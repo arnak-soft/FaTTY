@@ -468,7 +468,10 @@ void StripedListCtrl::Body::on_leave(wxMouseEvent&) { set_hover_tip(L""); }
 void StripedListCtrl::Body::on_mouse(wxMouseEvent& e) {
   SetFocus();
   const int row = hit_row(e.GetY());
-  if (row < 0) return;
+  if (row < 0) {
+    if (e.LeftDown()) owner_->select_only(-1, false);
+    return;
+  }
   if (e.RightUp()) {
     if (owner_->single_sel_ || !(e.ControlDown() || e.ShiftDown())) {
       owner_->select_only(row, true);
@@ -807,6 +810,8 @@ void StripedListCtrl::select_only(long row, bool notify) {
   if (row >= 0 && row < GetItemCount()) {
     rows_[static_cast<std::size_t>(row)].selected = true;
     anchor_ = row;
+  } else {
+    anchor_ = -1;
   }
   refresh_body();
   if (notify && row >= 0) emit_selected(row);

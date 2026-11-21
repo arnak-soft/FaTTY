@@ -11,7 +11,7 @@ inline constexpr std::string_view kWhatsNew =
     "• Общая очередь: команда и связка ждут, если уже что-то идёт\n"
     "• Список VPS: порядок Ctrl+↑/↓ или «Вверх»/«Вниз» в меню\n"
     "• Дата создания VPS — из календаря, по умолчанию день записи\n"
-    "• Разовая команда очищается после выполнения";
+    "• Клик по пустому месту в списке снимает выделение";
 
 std::string release_version_id(std::string_view version);
 bool should_show_whats_new(std::string_view last_seen, std::string_view current,
