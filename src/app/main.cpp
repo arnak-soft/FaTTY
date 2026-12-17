@@ -196,7 +196,10 @@ class FattyApp : public wxApp {
     closing_for_install_ = true;
     install_close_timer_.Stop();
     if (auto* frame = find_frame()) {
-      frame->request_close_for_install();
+      if (!frame->request_close_for_install()) {
+        closing_for_install_ = false;
+        install_close_timer_.Start(200);
+      }
       return;
     }
     wxWindowList top = wxTopLevelWindows;

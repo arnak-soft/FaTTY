@@ -57,6 +57,7 @@ class RunController {
     std::function<bool()> bundle_active;
     std::function<void(const std::string&, const wxColour*)> append_output;
     std::function<void(bool)> set_busy;
+    std::function<void()> queue_changed;
     std::function<void()> update_cwd_label;
     std::function<void(const std::string&)> set_status;
     /// Запуск связки из очереди (или сразу, если контроллер свободен).
@@ -80,12 +81,16 @@ class RunController {
                   std::vector<Command> cmds, int interval_sec);
   void pump_run_queue();
   void clear_run_queue();
-  std::string queue_suffix() const;
+  void pause_queue();
+  void continue_queue();
+  bool queue_paused() const { return queue_paused_; }
+  std::size_t queue_size() const { return run_queue_.size(); }
   bool has_queue() const { return !run_queue_.empty(); }
 
  private:
   Host host_;
   std::deque<QueuedJob> run_queue_;
+  bool queue_paused_ = false;
   bool is_occupied() const;
   void enqueue_job(QueuedJob job, const std::string& label);
   void start_ssh_run(Server server, std::string command, int timeout, bool login_shell, std::string title,

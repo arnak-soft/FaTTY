@@ -1,0 +1,413 @@
+﻿<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FaTTY — четыре концепции интерфейса</title>
+<style>
+:root{color-scheme:dark;--page:#0d1017;--panel:#171d29;--surface:#121722;--raised:#1c2332;--line:#2b3446;--ink:#f0f3fb;--muted:#a1aec4;--accent:#b6a7ff;--violet:#272342;--green:#80e0b7;--amber:#f5c485;--red:#ffa39f;--mono:Consolas,"Cascadia Mono",monospace;font:14px/1.5 "Segoe UI",sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(ellipse at 74% -260px,#342958 0,transparent 620px),var(--page);color:var(--ink)}
+button,input,select{font:inherit;color:inherit}
+button,select{cursor:pointer}
+button{border:0;background:none;text-align:left}
+button:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button:disabled{opacity:.5;cursor:default}
+a{color:inherit;text-decoration:none}
+.page{max-width:1512px;padding:26px clamp(16px,4vw,60px) 28px;margin:auto}
+.brand,.row,.spread,.topbar,.crumb,.tabs,.pills,.tools,.statusbar,.legend{display:flex;align-items:center;gap:12px}
+.spread{justify-content:space-between}
+.brand{font-weight:750;letter-spacing:.015em}
+.logo{display:grid;place-items:center;width:34px;height:34px;border-radius:10px;background:var(--accent);color:#17122a;font:700 19px var(--mono)}
+.brand span+span{margin-right:12px}
+.muted,.sub,.meta{color:var(--muted)}
+.sub,.meta{font-size:12px}
+.meta,.mono{font-family:var(--mono)}
+.eyebrow{font:12px var(--mono);letter-spacing:.09em;text-transform:uppercase;color:var(--accent)}
+.hero{margin:25px 0 20px}
+.hero h1{font-size:clamp(28px,4vw,51px);line-height:1.04;letter-spacing:-.05em;margin:8px 0 9px}
+.hero p{margin:0;color:var(--muted);max-width:65ch}
+.concepts{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:16px}
+.concept{display:grid;grid-template-columns:auto 1fr;gap:11px;align-items:center;padding:11px 13px;border:1px solid var(--line);border-radius:11px;background:var(--surface);min-width:0}
+.concept:hover,.concept.active{border-color:#8072bb;background:var(--violet)}
+.concept .index{font:12px var(--mono);color:var(--accent);align-self:start;margin-top:3px}
+.concept strong,.concept small{display:block}
+.concept small{color:var(--muted);margin-top:1px}
+.app{border:1px solid var(--line);border-radius:15px;overflow:hidden;background:var(--surface);box-shadow:0 20px 65px #0709119c}
+.topbar{min-height:53px;padding:8px 17px;border-bottom:1px solid var(--line);background:#1b2130;justify-content:space-between;flex-wrap:wrap}
+.window-mark{font:700 14px var(--mono);color:var(--accent)}
+.lab{font:11px var(--mono);color:var(--muted);white-space:nowrap}
+.workspace{display:grid;grid-template-columns:218px minmax(0,1fr);grid-template-rows:minmax(0,1fr) auto;height:clamp(530px,68vh,750px)}
+.sidebar{padding:18px 12px;border-right:1px solid var(--line);background:#141a26;display:flex;flex-direction:column;gap:5px}
+.label{padding:0 9px;margin:2px 0 9px;color:var(--muted);font:11px var(--mono);letter-spacing:.09em;text-transform:uppercase}
+.nav{width:100%;display:flex;align-items:center;gap:9px;padding:9px;border-radius:8px;min-width:0}
+.nav>span:last-child{min-width:0}
+.nav:hover,.tab:hover,.quiet:hover{background:#242d3e}
+.nav.active{background:var(--violet);color:#e4ddff;box-shadow:inset 2px 0 var(--accent)}
+.nav .sub{display:block;overflow:hidden;text-overflow:ellipsis}
+.dot{width:8px;height:8px;border-radius:100%;background:var(--green);display:inline-block;flex:none}
+.dot.warn{background:var(--amber)}
+.dot.bad{background:var(--red)}
+.divider{height:1px;background:var(--line);margin:10px 0}
+.side-end{margin-top:auto}
+.main{min-width:0;overflow:auto;padding:24px clamp(16px,2.4vw,35px) 23px}
+.main h2{margin:2px 0 4px;font-size:clamp(24px,3vw,34px);line-height:1.12;letter-spacing:-.035em;overflow-wrap:anywhere}
+.main h3{margin:0;font-size:16px}
+.main p{margin:2px 0}
+.scope{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;flex-wrap:wrap}
+.scope select,.picker{padding:6px 9px;border:1px solid var(--line);border-radius:7px;background:var(--panel);max-width:100%}
+.tabs{gap:4px;overflow:auto;align-items:stretch;border-bottom:1px solid var(--line);margin:18px 0 17px}
+.tab{padding:8px 11px 10px;color:var(--muted);border-bottom:2px solid transparent;white-space:nowrap}
+.tab.active{border-color:var(--accent);color:#e1d9ff}
+.tools{flex-wrap:wrap;justify-content:flex-end}
+.btn,.quiet,.primary{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 11px;border:1px solid var(--line);border-radius:7px;white-space:nowrap}
+.btn{background:var(--raised)}
+.btn:hover{border-color:#8277aa}
+.quiet{color:var(--muted);border-color:transparent}
+.primary{background:var(--accent);border-color:var(--accent);color:#191330;font-weight:650}
+.primary:hover{background:#d2c8ff}
+.pills{gap:6px;flex-wrap:wrap}
+.pill{padding:4px 9px;border-radius:6px;color:var(--muted);white-space:nowrap}
+.pill.active{color:var(--ink);background:#293247}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.panel-head{padding:11px 13px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.table{width:100%;border-collapse:collapse;text-align:left}
+.table th,.table td{padding:10px 12px;border-bottom:1px solid var(--line)}
+.table th{font-size:11px;color:var(--muted);font-weight:600;white-space:nowrap}
+.table td:first-child{width:48%}
+.table tr:last-child td{border-bottom:0}
+.table tr.selected td{background:#24223a}
+.name{font-weight:650}
+.table .sub{overflow-wrap:anywhere}
+.table .textbtn{padding:0;display:block;color:var(--ink);font-weight:650}
+.textbtn:hover{text-decoration:underline}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:5px;background:#23343a;color:var(--green);font:11px var(--mono);white-space:nowrap}
+.badge.warn{background:#382c28;color:var(--amber)}
+.badge.bad{background:#3a292e;color:var(--red)}
+.badge.neutral{background:#283045;color:#c5cde4}
+.dock{grid-column:1/-1;min-width:0;background:#111623;border-top:1px solid var(--line)}
+.dock-bar{min-height:32px;padding:4px 12px;background:#1a2030;flex-wrap:wrap;gap:4px 12px}
+.dock-bar select{padding-block:3px}
+.dock-streams{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+.dock-stream{min-width:0;background:#0e1420;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+.dock-stream + .dock-stream{border-left:1px solid var(--line)}
+.stream-title{font-size:12px;padding:5px 11px 0}
+.log{padding:4px 11px;margin:0;font:11px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;color:#c5d2ec;height:59px;overflow:auto}
+.shell-line{padding:0 6px 6px 11px;gap:5px;min-width:0;font:11px var(--mono);color:var(--green)}
+.shell-line input{flex:1;min-width:0;background:#0e1420;border:1px solid var(--line);border-radius:4px;padding:4px 5px;color:var(--ink)}
+.shell-line button{padding:3px 6px}
+.statusbar{justify-content:space-between;flex-wrap:wrap;background:#121722;border-top:1px solid var(--line);padding:6px 15px;color:var(--muted);font:11px var(--mono);min-height:29px}
+.statusbar .row{gap:7px}
+.section-space{margin-top:16px}
+.metric-grid,.issue-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.metric{padding:13px}
+.metric strong{display:block;font:600 24px/1.55 var(--mono)}
+.bar{height:5px;background:#283247;border-radius:10px;overflow:hidden;margin:5px 0}
+.bar i{display:block;height:100%;background:var(--accent)}
+.bar.warn i{background:var(--amber)}
+.bar.bad i{background:var(--red)}
+.task-head{background:linear-gradient(112deg,#272242,#171d29);border:1px solid #3c3657;border-radius:10px;padding:14px 16px}
+.task-head .spread,.heading{flex-wrap:wrap}
+.search{width:min(100%,230px);padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--surface)}
+.issue{display:block;padding:13px;width:100%;height:100%;text-align:left}
+.issue:hover,.issue.active{background:#282638}
+.issue strong{display:block;margin:6px 0 1px}
+.fleet-table td:first-child{width:auto}
+.fleet-table button{white-space:nowrap}
+.workspace.desk{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr)}
+.desk .main{padding:16px;display:grid;grid-template-rows:auto minmax(0,1fr)}
+.deskbar{padding:0 0 12px;justify-content:space-between;flex-wrap:wrap}
+.desk-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.desk-tabs.single{grid-template-columns:1fr}
+.desk-pane{min-width:0;border:1px solid var(--line);border-radius:10px;background:#151b27;overflow:hidden;display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr) auto}
+.desk-pane .topbar{background:#202637;padding:8px 11px}
+.desk-pane .pane-body{padding:12px;overflow:auto}
+.desk-pane .tabs{margin:0 0 12px}
+.desk-pane .table th,.desk-pane .table td{padding:8px 9px}
+.desk-pane .tab{padding-left:7px;padding-right:7px;font-size:13px}
+.desk-pane .metric-grid{gap:5px}
+.desk-pane .metric{padding:7px}
+.note{margin:13px 0 0;color:var(--muted);font-size:13px}
+dialog{background:var(--panel);color:var(--ink);border:1px solid #655984;border-radius:12px;max-width:min(420px,calc(100% - 24px));padding:20px;box-shadow:0 16px 70px #08080da8}
+dialog::backdrop{background:#090b13b8}
+dialog h2{margin:0 0 7px;font-size:20px}
+dialog p{margin:0 0 15px;color:var(--muted)}
+@media(max-width:980px){.workspace{grid-template-columns:170px minmax(0,1fr)}.table .sub{font-size:11px}.desk .main{padding:12px}}
+@media(max-width:760px){.concepts{grid-template-columns:repeat(2,1fr)}.desk-tabs{grid-template-columns:1fr}.workspace{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr) auto}.workspace.desk{height:auto}.desk-pane{min-height:385px}.desk .main{grid-template-rows:auto auto}.sidebar{flex-direction:row;overflow:auto;border-right:0;border-bottom:1px solid var(--line);padding:8px;align-items:center}.sidebar .label,.sidebar .divider,.sidebar .side-end{display:none}.sidebar .nav{width:auto;white-space:nowrap}.sidebar .sub{display:none}.table th,.table td{padding:8px}.main{padding:15px}}
+@media(max-width:430px){.concept{padding:8px;gap:6px}.concept small{line-height:1.25}.metric-grid,.issue-grid{grid-template-columns:1fr}.desktop-detail{display:none}.brand .muted{display:none}.statusbar{gap:5px}}
+</style>
+</head>
+<body>
+<main class="page">
+  <div class="brand"><span class="logo" aria-hidden="true">&gt;_</span><span>FaTTY</span><span class="muted sub">Исследование UX</span></div>
+  <header class="hero">
+    <div class="eyebrow">Интерактивные прототипы</div>
+    <h1>Работа с VPS</h1>
+    <p>Четыре способа организовать работу с серверами, командами и резервными копиями.</p>
+  </header>
+  <nav class="concepts" aria-label="Концепции интерфейса" id="concepts"></nav>
+  <section class="app" id="app" aria-label="Интерактивный мокап FaTTY"></section>
+  <p class="note" id="note"></p>
+</main>
+<dialog id="confirm">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-copy"></p>
+    <div class="tools"><button class="btn" value="cancel" autofocus>Отмена</button><button class="primary" value="run">Запустить демо</button></div>
+  </form>
+</dialog>
+<script>
+const concepts = [
+  { id: 'server', label: 'Сервер', short: 'Сначала выбрать VPS', note: 'Для работы с одним VPS за раз. Shell и последний вывод выбранного сервера всегда видны при смене режима.' },
+  { id: 'task', label: 'Действие', short: 'Сначала выбрать задачу', note: 'Для повторяющихся действий на разных VPS. Тип задачи остаётся выбранным, а цель задаётся рядом с кнопкой запуска.' },
+  { id: 'fleet', label: 'Парк VPS', short: 'Сначала увидеть проблему', note: 'Для обслуживания парка. Из сводки можно перейти прямо к диску, проверке связи или заданию резервного копирования.' },
+  { id: 'desk', label: 'Рабочие вкладки', short: 'Вести две задачи рядом', note: 'Для параллельной работы. У каждой панели свой VPS, режим, Shell и вывод.' },
+];
+const servers = {
+  'prod-api': { ip:'deploy@203.0.113.10:22', environment:'Продакшен', status:'warn', cpu:24, ram:61, disk:89, commands:['Статус API','Обновить приложение','Журнал API'], backups:['PostgreSQL','Файлы приложения'], paths:['/srv/api','/var/log','/etc/nginx'] },
+  'staging': { ip:'deploy@203.0.113.24:22', environment:'Тестовый', status:'ok', cpu:12, ram:39, disk:44, commands:['Статус API','Обновить приложение','Журнал API'], backups:['PostgreSQL'], paths:['/srv/staging','/var/log'] },
+  'backup-eu': { ip:'ops@198.51.100.8:22', environment:'Хранилище', status:'warn', cpu:8, ram:37, disk:66, commands:['Проверить хранилище','Журнал заданий'], backups:['Архив проектов','Метаданные'], paths:['/srv/archive','/var/log'] },
+  'edge-01': { ip:'ops@192.0.2.41:22', environment:'Прокси', status:'bad', cpu:null, ram:null, disk:null, commands:['Статус прокси','Журнал прокси'], backups:['Конфигурация'], paths:['/etc/nginx','/var/log'] },
+};
+const modes = {commands:'Команды', health:'Состояние', backup:'Резервные копии', files:'Файлы', journal:'Журнал'};
+const issues = [
+  {server:'edge-01', mode:'health', title:'Нет связи по SSH', detail:'edge-01 · последняя проверка 09:41', badge:'Нет связи', tone:'bad'},
+  {server:'prod-api', mode:'health', title:'Диск заполнен на 89%', detail:'prod-api · системный том', badge:'Диск', tone:'warn'},
+  {server:'backup-eu', mode:'backup', title:'Не удалась резервная копия', detail:'backup-eu · Архив проектов', badge:'Копии', tone:'warn'},
+];
+const pane = (server, mode) => ({server, mode, group:'commands', item:0, files:'', logs:{}, consoles:{}});
+const views = {
+  server:[pane('prod-api','commands')],
+  task:[pane('staging','backup')],
+  fleet:[pane('prod-api','overview')],
+  desk:[pane('staging','commands'),pane('prod-api','health')],
+};
+const modeKeys = Object.keys(modes);
+const readHash = () => concepts.find(concept => '#' + concept.id === location.hash)?.id ?? 'server';
+let active = readHash();
+let splitDesk = true;
+let incidentOnly = false;
+let pendingRun;
+const app = document.querySelector('#app');
+const dialog = document.querySelector('#confirm');
+const escapeHtml = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
+const dot = (status = 'ok') => '<span aria-hidden="true" class="dot ' + status + '"></span>';
+const badge = (text, tone = '') => '<span class="badge ' + tone + '">' + text + '</span>';
+const button = (label, action, value = '', css = 'btn') => '<button class="' + css + '" data-action="' + action + '" data-value="' + escapeHtml(value) + '">' + label + '</button>';
+const scopePicker = state => '<label class="scope">VPS <select data-field="server">' + Object.keys(servers).map(id => '<option' + (state.server === id ? ' selected' : '') + '>' + id + '</option>').join('') + '</select></label>';
+const nav = (label, action, value, selected) => '<button class="nav' + (selected ? ' active' : '') + '" data-action="' + action + '" data-value="' + value + '"' + (selected ? ' aria-current="true"' : '') + '>' + label + '</button>';
+const tabs = state => '<nav class="tabs" aria-label="Режимы VPS">' + modeKeys.map(mode => '<button class="tab' + (mode === state.mode ? ' active' : '') + '" data-action="mode" data-value="' + mode + '" aria-pressed="' + (mode === state.mode) + '">' + modes[mode] + '</button>').join('') + '</nav>';
+const logKey = state => [state.server, state.mode, state.group, state.item, state.files].join('|');
+const commandRows = {
+  'Статус API':['Проверка службы','2,1 с'],
+  'Обновить приложение':['Деплой','14,8 с'],
+  'Журнал API':['Последние записи','1,0 с'],
+  'Проверить хранилище':['Проверка доступности','1,7 с'],
+  'Журнал заданий':['Последние записи','0,9 с'],
+  'Статус прокси':['Проверка службы','—'],
+  'Журнал прокси':['Последние записи','—'],
+};
+function entries(state) {
+  const host = servers[state.server];
+  if (state.mode === 'backup') return host.backups;
+  if (state.group === 'chains') return [state.server === 'backup-eu' ? 'Проверка архива' : 'Проверка после обновления'];
+  return host.commands;
+}
+function consoleFor(state) {
+  const {server} = state;
+  const initial = {
+    'prod-api':'[09:42] Статус API\nСлужба активна · код выхода 0.',
+    'staging':'[09:31] Статус API\nСлужба активна · код выхода 0.',
+    'backup-eu':'[03:00] Архив проектов\nОшибка записи: место назначения недоступно.',
+    'edge-01':'[09:41] Проверка связи\nНет ответа по SSH.',
+  };
+  return state.consoles[server] ??= {
+    shell:server === 'edge-01' ? '[демо] VPS недоступен.' : '[демо] Shell подключён.',
+    draft:'',
+    output:initial[server],
+  };
+}
+function dock(state, chooseServer = false) {
+  const terminal = consoleFor(state);
+  const identity = chooseServer ? scopePicker(state) : '<span class="meta">' + state.server + '</span>';
+  return '<section class="dock" aria-label="Shell и вывод · ' + state.server + '"><header class="dock-bar spread"><div class="row">' + dot(servers[state.server].status) + '<strong>Консоль</strong></div>' + identity + '</header><div class="dock-streams">'
+    + '<section class="dock-stream" aria-label="Shell"><strong class="stream-title">Shell</strong><pre class="log" tabindex="0" data-stream aria-label="История Shell">' + escapeHtml(terminal.shell) + '</pre><form class="row shell-line" data-shell><span aria-hidden="true">❯</span><input name="command" aria-label="Команда Shell · ' + state.server + '" placeholder="Команда" value="' + escapeHtml(terminal.draft) + '" required><button class="btn" aria-label="Отправить в демо Shell">↵</button></form></section>'
+    + '<section class="dock-stream" aria-label="Вывод"><strong class="stream-title">Вывод</strong><pre class="log" tabindex="0" data-stream aria-live="polite" aria-label="Вывод последней операции">' + escapeHtml(terminal.output) + '</pre></section></div></section>';
+}
+function workTable(state) {
+  const backup = state.mode === 'backup';
+  const names = entries(state);
+  const title = backup ? 'Задания копирования' : state.group === 'chains' ? 'Связки' : 'Сохранённые команды';
+  const header = backup ? '<strong>' + title + '</strong>' : '<div class="pills">' + button('Команды','group','commands','pill' + (state.group === 'commands' ? ' active' : '')) + button('Связки','group','chains','pill' + (state.group === 'chains' ? ' active' : '')) + '</div>';
+  const rows = names.map((name,index) => {
+    const failed = backup && state.server === 'backup-eu' && index === 0;
+    const unavailable = state.server === 'edge-01';
+    const last = backup ? (index ? 'Вчера 03:15' : 'Сегодня 03:00') : (commandRows[name]?.[1] ?? '5,2 с');
+    const detail = backup ? (name === 'PostgreSQL' ? 'База данных' : 'Архив файлов') : (commandRows[name]?.[0] ?? 'Два шага');
+    const run = state.logs[[state.server,state.mode,state.group,index,state.files].join('|')];
+    const status = run ? badge(run.ok ? 'Демо · OK' : 'Демо · Ошибка',run.ok ? '' : 'bad') : failed ? badge('Ошибка','bad') : unavailable ? badge('Нет данных','neutral') : badge('OK');
+    return '<tr class="' + (index === state.item ? 'selected' : '') + '"><td>' + button(name,'item',index,'textbtn') + '<div class="sub">' + detail + '</div></td><td>' + status + '</td><td class="meta desktop-detail">' + last + '</td></tr>';
+  }).join('');
+  return '<section class="panel" aria-label="' + title + '"><div class="panel-head spread">' + header + '<div class="tools">' + button(backup ? 'Запустить копирование' : state.group === 'chains' ? 'Запустить связку' : 'Запустить','run','','primary') + '</div></div><table class="table"><thead><tr><th>' + (backup ? 'Задание' : state.group === 'chains' ? 'Связка' : 'Команда') + '</th><th>Итог</th><th class="desktop-detail">' + (backup ? 'Последний запуск' : 'Длительность') + '</th></tr></thead><tbody>' + rows + '</tbody></table></section>';
+}
+function health(state) {
+  const server = servers[state.server];
+  const metrics = [['CPU',server.cpu],['Память',server.ram],['Диск',server.disk]].map(([label,value]) => '<div class="panel metric"><div class="sub">' + label + '</div><strong>' + (value === null ? '—' : value + '%') + '</strong><div class="bar ' + (value >= 85 ? 'warn' : '') + '" aria-hidden="true"><i style="width:' + (value ?? 0) + '%"></i></div></div>').join('');
+  const status = server.status === 'bad' ? 'Нет ответа по SSH' : server.disk >= 85 ? 'Диск заполняется' : 'SSH доступен';
+  const detail = server.status === 'bad' ? 'Последняя попытка · 09:41' : server.disk >= 85 ? 'Системный том · 22 из 25 ГБ' : 'Последний замер · 09:42';
+  return '<div class="metric-grid">' + metrics + '</div><div class="panel section-space"><div class="panel-head spread"><div><strong>' + status + '</strong><div class="sub">' + detail + '</div></div><div class="tools">' + button('Обновить замер','run','','btn') + '</div></div></div>';
+}
+function files(state) {
+  const items = state.files ? ['README.txt','service.log'] : servers[state.server].paths;
+  return '<div class="panel"><div class="panel-head spread"><div><strong>Файлы VPS</strong><div class="sub mono">' + (state.files || '/') + '</div></div>' + (state.files ? button('К списку каталогов','files') : '') + '</div><table class="table"><tbody>' + items.map(name => '<tr><td>' + (state.files ? name : button(name,'files',name,'textbtn')) + '</td><td class="sub">' + (state.files ? 'Файл' : 'Каталог') + '</td></tr>').join('') + '</tbody></table></div>';
+}
+function journal(state) {
+  const host = servers[state.server];
+  const history = Object.entries(state.logs).filter(([key]) => key.startsWith(state.server + '|')).reverse().map(([,run]) => '<tr><td>' + escapeHtml(run.label) + '</td><td>' + badge(run.ok ? 'Демо · OK' : 'Демо · Ошибка',run.ok ? '' : 'bad') + '</td></tr>').join('');
+  return '<div class="panel"><div class="panel-head"><strong>История · ' + state.server + '</strong></div><table class="table"><thead><tr><th>Операция</th><th>Итог</th></tr></thead><tbody>' + history + '<tr><td>' + host.backups[0] + '<div class="sub">Сегодня 03:00 · резервные копии</div></td><td>' + (state.server === 'backup-eu' ? badge('Ошибка','bad') : badge('OK')) + '</td></tr></tbody></table></div>';
+}
+function content(state) {
+  if (state.mode === 'health') return health(state);
+  if (state.mode === 'files') return files(state);
+  if (state.mode === 'journal') return journal(state);
+  return workTable(state);
+}
+function serverList(state) {
+  return '<aside class="sidebar"><div class="label">Мои серверы</div>' + Object.entries(servers).map(([id,host]) => nav(dot(host.status) + '<span><strong>' + id + '</strong><span class="sub">' + host.environment + '</span></span>','server',id,state.server === id)).join('') + '</aside>';
+}
+function serverHeading(state) {
+  const host = servers[state.server];
+  return '<div class="heading spread"><div><div class="scope">' + host.environment + '</div><h2>' + state.server + '</h2><p class="meta">' + host.ip + '</p></div>' + badge(host.status === 'bad' ? 'Нет связи' : host.status === 'warn' ? 'Есть предупреждение' : 'Доступен',host.status === 'ok' ? '' : host.status) + '</div>';
+}
+function serverView(state) {
+  return '<div class="workspace" data-pane="0">' + serverList(state) + '<section class="main">' + serverHeading(state) + tabs(state) + content(state) + '</section>' + dock(state) + '</div>';
+}
+function taskView(state) {
+  const panel = '<aside class="sidebar"><div class="label">Операции</div>' + modeKeys.map(mode => nav('<span>' + modes[mode] + '</span>','mode',mode,state.mode === mode)).join('') + '</aside>';
+  const heading = '<div class="task-head"><div class="spread"><div><h2>' + modes[state.mode] + '</h2><div class="meta">' + servers[state.server].ip + '</div></div>' + scopePicker(state) + '</div></div>';
+  return '<div class="workspace" data-pane="0">' + panel + '<section class="main">' + heading + '<div class="section-space">' + content(state) + '</div></section>' + dock(state) + '</div>';
+}
+function fleetView(state) {
+  const overview = state.mode === 'overview';
+  const sidebar = '<aside class="sidebar"><div class="label">Мониторинг</div>' + nav('<span>Обзор парка</span>','overview','all',overview && !incidentOnly) + nav('<span>Требуют внимания · 3</span>','overview','issues',overview && incidentOnly) + '<div class="divider"></div><div class="label">Серверы</div>' + Object.entries(servers).map(([id,host]) => nav(dot(host.status) + '<span>' + id + '</span>','fleet-server',id,!overview && state.server === id)).join('') + '</aside>';
+  const cards = issues.map((issue,index) => '<div class="panel">' + button(badge(issue.badge,issue.tone) + '<strong>' + issue.title + '</strong><span class="sub">' + issue.detail + '</span>','issue',index,'issue') + '</div>').join('');
+  const rows = Object.entries(servers).filter(([,host]) => !incidentOnly || host.status !== 'ok').map(([id,host]) => '<tr><td>' + button(id,'fleet-server',id,'textbtn') + '<div class="sub">' + host.environment + '</div></td><td>' + badge(host.status === 'bad' ? 'Нет связи' : 'Доступен',host.status === 'bad' ? 'bad' : '') + '</td><td class="meta desktop-detail">' + (host.disk === null ? '—' : host.disk + '%') + '</td><td>' + button('Открыть','fleet-server',id,'quiet') + '</td></tr>').join('');
+  const table = '<div class="panel section-space"><div class="panel-head"><strong>' + (incidentOnly ? 'Серверы с проблемами' : 'Все серверы') + '</strong></div><table class="table fleet-table"><thead><tr><th>VPS</th><th>SSH</th><th class="desktop-detail">Диск</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  const summary = '<h2>' + (incidentOnly ? 'Требуют внимания' : 'Обзор парка') + '</h2><p class="sub">4 VPS · 3 доступны · 1 без связи</p><div class="issue-grid section-space">' + cards + '</div>' + table;
+  const detail = '<div class="crumb">' + button('← Обзор парка','overview',incidentOnly ? 'issues' : 'all','quiet') + '</div>' + serverHeading(state) + tabs(state) + content(state);
+  return '<div class="workspace" data-pane="0">' + sidebar + '<section class="main">' + (overview ? summary : detail) + '</section>' + dock(state,overview) + '</div>';
+}
+function deskView(panes) {
+  const visible = splitDesk ? panes : panes.slice(0,1);
+  const body = visible.map((state,index) => '<article class="desk-pane" data-pane="' + index + '"><div class="topbar"><div class="row">' + dot(servers[state.server].status) + '<strong>' + state.server + '</strong></div>' + scopePicker(state) + '</div><div class="pane-body">' + tabs(state) + content(state) + '</div>' + dock(state) + '</article>').join('');
+  return '<div class="workspace desk"><section class="main"><div class="row deskbar"><div><h2>Рабочие вкладки</h2><p class="sub">' + (splitDesk ? 'Две панели со своим VPS и режимом' : 'Одна панель') + '</p></div>' + button(splitDesk ? 'Скрыть вторую панель' : 'Открыть вторую панель','split') + '</div><div class="desk-tabs' + (splitDesk ? '' : ' single') + '">' + body + '</div></section></div>';
+}
+function render() {
+  const concept = concepts.find(entry => entry.id === active);
+  const current = views[active];
+  document.querySelector('#concepts').innerHTML = concepts.map(({id,label,short},index) => '<a class="concept' + (id === active ? ' active' : '') + '" href="#' + id + '"' + (id === active ? ' aria-current="page"' : '') + '><span class="index">0' + (index + 1) + '</span><span><strong>' + label + '</strong><small>' + short + '</small></span></a>').join('');
+  const layouts = {server:serverView,task:taskView,fleet:fleetView,desk:() => deskView(current)};
+  app.innerHTML = '<header class="topbar"><div class="row"><span class="window-mark" aria-hidden="true">&gt;_</span><strong>FaTTY</strong><span class="muted">/</span><span>' + concept.label + '</span></div><span class="lab">ЛОКАЛЬНОЕ ДЕМО</span></header>' + layouts[active](current[0]) + '<footer class="statusbar"><span class="row">' + dot() + 'Демонстрационные данные</span><span>SSH-запуски симулируются</span></footer>';
+  app.querySelectorAll('[data-stream]').forEach(stream => {stream.scrollTop = stream.scrollHeight;});
+  document.querySelector('#note').textContent = concept.note;
+}
+function changeContext(state, field, value) {
+  if (state[field] === value) return;
+  state[field] = value;
+  state.item = 0;
+  state.files = '';
+}
+function contextFor(element) {
+  return views[active][Number(element.closest('[data-pane]')?.dataset.pane ?? 0)];
+}
+app.addEventListener('change', event => {
+  if (event.target.dataset.field === 'server') {
+    changeContext(contextFor(event.target),'server',event.target.value);
+    const paneIndex = event.target.closest('[data-pane]').dataset.pane;
+    render();
+    app.querySelector('[data-pane="' + paneIndex + '"] select')?.focus({preventScroll:true});
+  }
+});
+app.addEventListener('click', event => {
+  const control = event.target.closest('[data-action]');
+  if (!control) return;
+  const {action,value} = control.dataset;
+  const state = contextFor(control);
+  const paneIndex = control.closest('[data-pane]')?.dataset.pane;
+  if (action === 'run') {
+    const label = state.mode === 'health' ? 'Обновить замер' : entries(state)[state.item];
+    pendingRun = {state,label,control};
+    dialog.returnValue = 'cancel';
+    document.querySelector('#confirm-title').textContent = label;
+    document.querySelector('#confirm-copy').textContent = 'Целевой VPS: ' + state.server + ' · ' + servers[state.server].ip + '.';
+    dialog.showModal();
+    return;
+  }
+  if (action === 'split') splitDesk = !splitDesk;
+  if (action === 'server' || action === 'mode' || action === 'group') changeContext(state,action,value);
+  if (action === 'item') {
+    state.item = Number(value);
+  }
+  if (action === 'files') state.files = value;
+  if (action === 'overview') {
+    incidentOnly = value === 'issues';
+    changeContext(state,'mode','overview');
+  }
+  if (action === 'fleet-server' || action === 'issue') {
+    const issue = action === 'issue' ? issues[Number(value)] : {server:value,mode:'health'};
+    changeContext(state,'server',issue.server);
+    changeContext(state,'mode',issue.mode);
+  }
+  render();
+  const focusRoot = paneIndex === undefined ? app : app.querySelector('[data-pane="' + paneIndex + '"]') ?? app;
+  const replacement = [...focusRoot.querySelectorAll('[data-action]')].find(element => element.dataset.action === action && element.dataset.value === value);
+  (replacement ?? focusRoot.querySelector('.tab.active, .nav.active, button'))?.focus({preventScroll:true});
+});
+app.addEventListener('input', event => {
+  if (event.target.matches('[data-shell] input')) {
+    consoleFor(contextFor(event.target)).draft = event.target.value;
+  }
+});
+app.addEventListener('submit', event => {
+  if (!event.target.matches('[data-shell]')) return;
+  event.preventDefault();
+  const state = contextFor(event.target);
+  const command = String(new FormData(event.target).get('command')).trim();
+  if (!command) return;
+  const terminal = consoleFor(state);
+  const response = state.server === 'edge-01' ? 'Нет ответа по SSH.' : 'Команда получена.';
+  terminal.shell += '\n' + state.server + ' › ' + command + '\n[демо] ' + response;
+  terminal.draft = '';
+  const paneIndex = event.target.closest('[data-pane]').dataset.pane;
+  const pane = app.querySelector('[data-pane="' + paneIndex + '"]');
+  const history = pane.querySelector('[data-stream]');
+  history.textContent = terminal.shell;
+  history.scrollTop = history.scrollHeight;
+  event.target.reset();
+  event.target.elements.command.value = '';
+  event.target.elements.command.focus({preventScroll:true});
+});
+dialog.addEventListener('close', () => {
+  if (dialog.returnValue !== 'run' || !pendingRun) {
+    pendingRun?.control.focus({preventScroll:true});
+    pendingRun = undefined;
+    return;
+  }
+  const {state,label} = pendingRun;
+  pendingRun = undefined;
+  const ok = state.server !== 'edge-01';
+  const message = state.mode === 'backup' ? 'Копия сохранена локально.' : state.mode === 'health' ? 'Замер обновлён.' : 'Код выхода: 0';
+  state.logs[logKey(state)] = {label,ok};
+  consoleFor(state).output = '[демо] ' + state.server + ' · ' + label + '\n' + (ok ? message : 'Нет ответа по SSH.');
+  const paneIndex = views[active].indexOf(state);
+  render();
+  app.querySelector('[data-pane="' + paneIndex + '"] [data-action="run"]')?.focus({preventScroll:true});
+});
+window.addEventListener('hashchange', () => {
+  active = readHash();
+  render();
+});
+render();
+</script>
+</body>
+</html>

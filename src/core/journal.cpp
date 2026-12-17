@@ -130,8 +130,18 @@ std::string status_label(const std::string& status) {
   if (status == "timeout") return "таймаут";
   if (status == "cancelled") return "прервано";
   if (status == "error") return "сбой";
+  if (status == "connection_error") return "ошибка подключения";
   if (status == "warn") return "средне";
   return status;
+}
+
+std::string run_result_label(const std::string& status) {
+  if (status == "ok") return "Успешно";
+  if (status == "connection_error") return "Ошибка подключения";
+  if (status == "timeout") return "Таймаут";
+  if (status == "cancelled") return "Прервано";
+  if (status == "failed") return "Ошибка команды";
+  return "Сбой запуска";
 }
 
 std::string kind_label(const std::string& kind) {

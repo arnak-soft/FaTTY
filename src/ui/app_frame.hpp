@@ -45,7 +45,7 @@ class AppFrame : public wxFrame {
   AppFrame(Config config, SessionVault vault);
   bool is_busy() const { return busy_; }
   bool files_busy() const;
-  void request_close_for_install();
+  bool request_close_for_install();
 
  private:
   void build_menu();
@@ -65,10 +65,11 @@ class AppFrame : public wxFrame {
   void stop_all_shells();
   TerminalView* active_terminal();
   ShellSession* active_shell();
-  void persist();
+  bool persist();
+  void update_queue_button();
   void maybe_run_backup();
   void apply_ui_theme();
-  void refresh_servers(const std::string& keep_id = {});
+  void refresh_servers(const std::string& keep_id = {}, bool filter_changed = false);
   void refresh_server_health();
   void refresh_commands();
   void update_server_heading();
@@ -163,6 +164,8 @@ class AppFrame : public wxFrame {
   bool window_maximized_ = false;
   std::string normal_geometry_;
   std::string server_filter_;
+  bool server_selection_required_ = false;
+  std::string config_save_error_;
   bool show_archived_servers_ = false;
   std::string busy_label_;
   std::string command_sort_by_;
@@ -236,6 +239,12 @@ class AppFrame : public wxFrame {
   HelpWindow* help_window_ = nullptr;
   std::map<std::string, BundleStepsWindow*> bundle_steps_windows_;
   RoundButton* health_btn_ = nullptr;
+  wxStaticText* health_alert_count_{};
+  wxStaticText* config_save_notice_{};
+  RoundButton* config_retry_btn_{};
+  RoundButton* queue_btn_{};
+  RoundButton* quick_run_btn_{};
+  RoundButton* bundle_run_btn_{};
   wxTimer title_quirk_timer_;
   std::string title_before_quirk_;
 };

@@ -266,8 +266,9 @@ void SSHSession::cancel() {
 
 RunResult SSHSession::run(const Server& server, const std::string& command, int timeout_sec, bool login_shell,
                           const OutputCb& on_output, const std::string& cwd_in, std::string_view shell,
-                          bool echo_local) {
-  cancel_ = false;
+                          bool echo_local, bool reset_cancel) {
+  if (reset_cancel) cancel_ = false;
+  if (cancel_) return {130, cwd_in};
   std::string cwd = trim(cwd_in);
   std::string where = cwd.empty() ? "" : ("  " + cwd);
   if (echo_local) {
@@ -277,9 +278,15 @@ RunResult SSHSession::run(const Server& server, const std::string& command, int 
   try {
     raw = ssh_connect_raw(server);
     session_.store(raw);
-  } catch (const SSHError&) {
+  } catch (const SSHError& exc) {
     session_.store(nullptr);
-    throw;
+    if (cancel_) return {130, cwd};
+    throw SSHConnectionError(exc.what());
+  }
+  if (cancel_) {
+    ssh_close_raw(raw);
+    session_.store(nullptr);
+    return {130, cwd};
   }
   auto [remote, mark] = wrap_remote_command(command, cwd, login_shell, shell);
   CwdOutputFilter filt(mark, on_output);
@@ -294,11 +301,12 @@ RunResult SSHSession::run(const Server& server, const std::string& command, int 
     throw SSHError("Не удалось запустить команду: нет канала");
   }
   channel_.store(channel);
-  if (libssh2_channel_exec(channel, remote.c_str()) != 0) {
+  if (cancel_ || libssh2_channel_exec(channel, remote.c_str()) != 0) {
     channel_.store(nullptr);
     libssh2_channel_free(channel);
     ssh_close_raw(raw);
     session_.store(nullptr);
+    if (cancel_) return {130, cwd};
     throw SSHError("Не удалось запустить команду");
   }
   libssh2_channel_set_blocking(channel, 0);

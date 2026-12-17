@@ -210,27 +210,221 @@ void SFTPSession::remove(const RemoteEntry& entry) {
   }
 }
 
+namespace {
+
+bool remote_file_info(LIBSSH2_SFTP* sftp, const std::string& path, LIBSSH2_SFTP_ATTRIBUTES& attrs) {
+  if (libssh2_sftp_lstat(sftp, path.c_str(), &attrs) == 0) return true;
+  if (libssh2_sftp_last_error(sftp) == LIBSSH2_FX_NO_SUCH_FILE) return false;
+  throw SFTPError("Не удалось проверить «" + path + "»");
+}
+
+std::string destination_path(LIBSSH2_SFTP* sftp, const std::string& path) {
+  LIBSSH2_SFTP_ATTRIBUTES attrs{};
+  if (!remote_file_info(sftp, path, attrs) || !(attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) ||
+      !LIBSSH2_SFTP_S_ISLNK(attrs.permissions)) return path;
+  char resolved[4096];
+  const int count = libssh2_sftp_realpath(sftp, path.c_str(), resolved, sizeof(resolved));
+  if (count < 0) throw SFTPError("Не удалось разрешить ссылку «" + path + "»");
+  return std::string(resolved, static_cast<std::size_t>(count));
+}
+
+class RemoteUpload {
+ public:
+  RemoteUpload(LIBSSH2_SFTP* sftp, const std::string& destination)
+      : sftp_(sftp), path_(posix_join(destination.substr(0, destination.find_last_of('/') + 1),
+                                     ".fatty-" + new_uuid() + ".part")) {
+    handle_ = libssh2_sftp_open(sftp_, path_.c_str(),
+                                 LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_EXCL, 0600);
+    if (!handle_) throw SFTPError("Не удалось создать временный файл рядом с «" + destination + "»");
+  }
+
+  ~RemoteUpload() {
+    if (handle_) libssh2_sftp_close(handle_);
+    if (!published_) libssh2_sftp_unlink(sftp_, path_.c_str());
+  }
+
+  void write(std::string_view bytes, const std::atomic<bool>& cancel) {
+    while (!bytes.empty()) {
+      if (cancel) throw TransferCancelled();
+      const auto count = libssh2_sftp_write(handle_, bytes.data(), bytes.size());
+      if (count <= 0) throw SFTPError("Не удалось записать временный файл на сервере");
+      bytes.remove_prefix(static_cast<std::size_t>(count));
+    }
+  }
+
+  void publish(const std::string& destination, bool replace, long long expected_mtime,
+               const std::atomic<bool>& cancel) {
+    LIBSSH2_SFTP_ATTRIBUTES attrs{};
+    bool exists = remote_file_info(sftp_, destination, attrs);
+    check_target(destination, exists, attrs, replace, expected_mtime);
+    if (exists && (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS)) {
+      LIBSSH2_SFTP_ATTRIBUTES mode{};
+      mode.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
+      mode.permissions = attrs.permissions & 0777;
+      if (libssh2_sftp_fsetstat(handle_, &mode) != 0) {
+        throw SFTPError("Не удалось сохранить права исходного файла");
+      }
+    }
+    const int close_result = libssh2_sftp_close(handle_);
+    handle_ = nullptr;
+    if (close_result != 0) throw SFTPError("Сервер не подтвердил запись файла");
+
+    attrs = {};
+    exists = remote_file_info(sftp_, destination, attrs);
+    check_target(destination, exists, attrs, replace, expected_mtime);
+    if (cancel) throw TransferCancelled();
+    int rc = exists
+        ? libssh2_sftp_posix_rename(sftp_, path_.c_str(), destination.c_str())
+        : libssh2_sftp_rename_ex(sftp_, path_.c_str(), static_cast<unsigned>(path_.size()),
+                                 destination.c_str(), static_cast<unsigned>(destination.size()), 0);
+    if (exists && (rc == LIBSSH2_FX_OP_UNSUPPORTED ||
+                   (rc == LIBSSH2_ERROR_SFTP_PROTOCOL &&
+                    libssh2_sftp_last_error(sftp_) == LIBSSH2_FX_OP_UNSUPPORTED))) {
+      if (cancel) throw TransferCancelled();
+      rc = libssh2_sftp_rename_ex(sftp_, path_.c_str(), static_cast<unsigned>(path_.size()),
+                                   destination.c_str(), static_cast<unsigned>(destination.size()),
+                                   LIBSSH2_SFTP_RENAME_ATOMIC | LIBSSH2_SFTP_RENAME_OVERWRITE);
+    }
+    if (rc != 0) {
+      if (!exists && !replace && remote_file_info(sftp_, destination, attrs)) {
+        throw RemoteFileExists("Файл уже существует: " + destination);
+      }
+      throw SFTPError("Сервер не подтвердил замену файла «" + destination + "»");
+    }
+    published_ = true;
+  }
+
+ private:
+  static void check_target(const std::string& path, bool exists, const LIBSSH2_SFTP_ATTRIBUTES& attrs,
+                           bool replace, long long expected_mtime) {
+    if (expected_mtime >= 0 &&
+        (!exists || !(attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ||
+         static_cast<long long>(attrs.mtime) != expected_mtime)) {
+      throw RemoteFileChanged("Файл на сервере изменился или был удалён: " + path);
+    }
+    if (!exists) return;
+    if (!replace) throw RemoteFileExists("Файл уже существует: " + path);
+    if ((attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) && !LIBSSH2_SFTP_S_ISREG(attrs.permissions)) {
+      throw SFTPError("Назначение не является обычным файлом: " + path);
+    }
+  }
+
+  LIBSSH2_SFTP* sftp_;
+  std::string path_;
+  LIBSSH2_SFTP_HANDLE* handle_ = nullptr;
+  bool published_ = false;
+};
+
+class TransferProgress {
+ public:
+  TransferProgress(long long total, SFTPSession::ProgressCb callback)
+      : total_(total), callback_(std::move(callback)) {}
+
+  void advance(long long count) {
+    sent_ += count;
+    const auto now = std::chrono::steady_clock::now();
+    if (callback_ && (sent_ >= total_ || now - last_ >= std::chrono::milliseconds(50))) {
+      last_ = now;
+      callback_(sent_, total_ > 0 ? total_ : sent_);
+    }
+  }
+
+ private:
+  long long total_;
+  long long sent_ = 0;
+  SFTPSession::ProgressCb callback_;
+  std::chrono::steady_clock::time_point last_ = std::chrono::steady_clock::now();
+};
+
+}  // namespace
+
 bool SFTPSession::exists(const std::string& name) {
   std::lock_guard lock(mutex_);
   auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
   if (!sftp) throw SFTPError("SFTP-сессия закрыта");
   LIBSSH2_SFTP_ATTRIBUTES attrs{};
-  auto path = posix_join(remote_cwd, name);
-  return libssh2_sftp_stat(sftp, path.c_str(), &attrs) == 0;
+  return remote_file_info(sftp, posix_join(remote_cwd, name), attrs);
 }
 
-void SFTPSession::upload(const std::filesystem::path& local, const std::string& remote_name, ProgressCb on_progress) {
-  if (!std::filesystem::is_regular_file(local)) {
-    throw SFTPError("Локальный файл не найден: " + local.string());
+void SFTPSession::upload(const std::filesystem::path& local, const std::string& remote_name, ProgressCb on_progress,
+                         bool replace) {
+  std::lock_guard lock(mutex_);
+  auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
+  if (!sftp) throw SFTPError("SFTP-сессия закрыта");
+  const auto total = static_cast<long long>(std::filesystem::file_size(local));
+  std::ifstream input(local, std::ios::binary);
+  if (!input) throw SFTPError("Не удалось открыть локальный файл");
+  auto path = posix_join(remote_cwd, remote_name);
+  LIBSSH2_SFTP_ATTRIBUTES attrs{};
+  if (!replace && remote_file_info(sftp, path, attrs)) throw RemoteFileExists("Файл уже существует: " + path);
+  if (replace) path = destination_path(sftp, path);
+
+  RemoteUpload temporary(sftp, path);
+  TransferProgress progress(total, std::move(on_progress));
+  long long sent = 0;
+  char buffer[32768];
+  while (input.read(buffer, sizeof(buffer)) || input.gcount() > 0) {
+    const auto count = input.gcount();
+    temporary.write({buffer, static_cast<std::size_t>(count)}, cancel_);
+    sent += count;
+    progress.advance(count);
   }
-  transfer(local.string(), posix_join(remote_cwd, remote_name), false, static_cast<long long>(std::filesystem::file_size(local)),
-           std::move(on_progress));
+  if (input.bad() || !input.eof() || sent != total) throw SFTPError("Локальный файл изменился или не прочитан полностью");
+  temporary.publish(path, replace, -1, cancel_);
 }
 
 void SFTPSession::download(const std::string& remote_name, const std::filesystem::path& local, long long size,
                            ProgressCb on_progress) {
-  std::filesystem::create_directories(local.parent_path());
-  transfer(local.string(), posix_join(remote_cwd, remote_name), true, std::max(0LL, size), std::move(on_progress));
+  std::lock_guard lock(mutex_);
+  auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
+  if (!sftp) throw SFTPError("SFTP-сессия закрыта");
+  const auto parent = local.parent_path();
+  if (!parent.empty()) std::filesystem::create_directories(parent);
+  const auto staging_dir = parent / (".fatty-" + new_uuid());
+  const auto temporary = staging_dir / "download.part";
+  if (!std::filesystem::create_directory(staging_dir)) throw SFTPError("Не удалось создать временную папку");
+
+  LIBSSH2_SFTP_HANDLE* handle = nullptr;
+  try {
+    const auto remote = posix_join(remote_cwd, remote_name);
+    handle = libssh2_sftp_open(sftp, remote.c_str(), LIBSSH2_FXF_READ, 0);
+    if (!handle) throw SFTPError("Не удалось открыть «" + remote + "»");
+    LIBSSH2_SFTP_ATTRIBUTES attrs{};
+    if (libssh2_sftp_fstat(handle, &attrs) != 0 || !(attrs.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+      throw SFTPError("Не удалось проверить размер файла на сервере");
+    }
+    const auto expected = static_cast<long long>(attrs.filesize);
+    TransferProgress progress(expected > 0 ? expected : size, std::move(on_progress));
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    if (!output) throw SFTPError("Не удалось открыть временный файл для скачивания");
+    long long received = 0;
+    char buffer[32768];
+    while (true) {
+      if (cancel_) throw TransferCancelled();
+      const auto count = libssh2_sftp_read(handle, buffer, sizeof(buffer));
+      if (count == 0) break;
+      if (count < 0) throw SFTPError("Не удалось прочитать файл с сервера");
+      output.write(buffer, static_cast<std::streamsize>(count));
+      if (!output) throw SFTPError("Не удалось записать скачанные данные");
+      received += count;
+      progress.advance(count);
+    }
+    output.close();
+    if (!output || received != expected) throw SFTPError("Скачанный файл записан не полностью");
+    const int close_result = libssh2_sftp_close(handle);
+    handle = nullptr;
+    if (close_result != 0) throw SFTPError("Сервер не подтвердил завершение скачивания");
+    if (cancel_) throw TransferCancelled();
+    std::filesystem::rename(temporary, local);
+  } catch (...) {
+    if (handle) libssh2_sftp_close(handle);
+    std::error_code ec;
+    std::filesystem::remove(temporary, ec);
+    std::filesystem::remove(staging_dir, ec);
+    throw;
+  }
+  std::error_code ec;
+  std::filesystem::remove(staging_dir, ec);
 }
 
 SFTPSession::FileStat SFTPSession::stat_name(const std::string& remote_name) {
@@ -251,7 +445,6 @@ SFTPSession::FileStat SFTPSession::stat_name(const std::string& remote_name) {
 
 SFTPSession::FileBytes SFTPSession::read_file(const std::string& remote_name, long long known_size,
                                               ProgressCb on_progress) {
-  cancel_ = false;
   std::lock_guard lock(mutex_);
   auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
   if (!sftp) throw SFTPError("SFTP-сессия закрыта");
@@ -304,122 +497,19 @@ SFTPSession::FileBytes SFTPSession::read_file(const std::string& remote_name, lo
 
 void SFTPSession::write_file(const std::string& remote_name, std::string_view data, long long expected_mtime,
                              ProgressCb on_progress) {
-  cancel_ = false;
   std::lock_guard lock(mutex_);
   auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
   if (!sftp) throw SFTPError("SFTP-сессия закрыта");
-  const auto path = posix_join(remote_cwd, remote_name);
-  if (expected_mtime >= 0) {
-    LIBSSH2_SFTP_ATTRIBUTES attrs{};
-    if (libssh2_sftp_stat(sftp, path.c_str(), &attrs) == 0) {
-      const long long mtime =
-          (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ? static_cast<long long>(attrs.mtime) : 0;
-      if (mtime != expected_mtime) {
-        throw SFTPError("Файл на сервере изменился с момента открытия");
-      }
-    }
+  const auto path = destination_path(sftp, posix_join(remote_cwd, remote_name));
+  RemoteUpload temporary(sftp, path);
+  TransferProgress progress(static_cast<long long>(data.size()), std::move(on_progress));
+  while (!data.empty()) {
+    const auto chunk = data.substr(0, 32768);
+    temporary.write(chunk, cancel_);
+    progress.advance(static_cast<long long>(chunk.size()));
+    data.remove_prefix(chunk.size());
   }
-  auto* handle =
-      libssh2_sftp_open(sftp, path.c_str(), LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC, 0644);
-  if (!handle) throw SFTPError("Не удалось сохранить «" + remote_name + "»");
-  try {
-    const long long total = static_cast<long long>(data.size());
-    long long sent = 0;
-    auto last = std::chrono::steady_clock::now();
-    std::size_t off = 0;
-    while (off < data.size()) {
-      if (cancel_) throw TransferCancelled();
-      const auto chunk = std::min<std::size_t>(32768, data.size() - off);
-      std::size_t wrote = 0;
-      while (wrote < chunk) {
-        const auto w = libssh2_sftp_write(handle, data.data() + off + wrote, chunk - wrote);
-        if (w < 0) throw SFTPError("Не удалось сохранить «" + remote_name + "»");
-        wrote += static_cast<std::size_t>(w);
-        sent += w;
-      }
-      off += chunk;
-      const auto now = std::chrono::steady_clock::now();
-      if (on_progress && (now - last >= std::chrono::milliseconds(50) || sent >= total)) {
-        last = now;
-        on_progress(sent, total > 0 ? total : sent);
-      }
-    }
-  } catch (const TransferCancelled&) {
-    libssh2_sftp_close(handle);
-    libssh2_sftp_unlink(sftp, path.c_str());
-    throw;
-  } catch (...) {
-    libssh2_sftp_close(handle);
-    throw;
-  }
-  libssh2_sftp_close(handle);
-}
-
-void SFTPSession::transfer(const std::string& local, const std::string& remote, bool download, long long size,
-                           ProgressCb on_progress) {
-  cancel_ = false;
-  std::lock_guard lock(mutex_);
-  auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
-  if (!sftp) throw SFTPError("SFTP-сессия закрыта");
-  LIBSSH2_SFTP_HANDLE* handle = nullptr;
-  std::fstream file;
-  try {
-    if (download) {
-      handle = libssh2_sftp_open(sftp, remote.c_str(), LIBSSH2_FXF_READ, 0);
-      if (!handle) throw SFTPError("Не удалось передать файл");
-      file.open(local, std::ios::binary | std::ios::out | std::ios::trunc);
-    } else {
-      handle = libssh2_sftp_open(sftp, remote.c_str(),
-                                 LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC, 0644);
-      if (!handle) throw SFTPError("Не удалось передать файл");
-      file.open(local, std::ios::binary | std::ios::in);
-    }
-    if (!file) throw SFTPError("Не удалось передать файл");
-    char buf[32768];
-    long long sent = 0;
-    auto last = std::chrono::steady_clock::now();
-    while (true) {
-      if (cancel_) throw TransferCancelled();
-      ssize_t n = 0;
-      if (download) {
-        n = libssh2_sftp_read(handle, buf, sizeof(buf));
-        if (n == 0) break;
-        if (n < 0) throw SFTPError("Не удалось передать файл");
-        file.write(buf, n);
-        sent += n;
-      } else {
-        file.read(buf, sizeof(buf));
-        n = static_cast<ssize_t>(file.gcount());
-        if (n <= 0) break;
-        ssize_t off = 0;
-        while (off < n) {
-          auto w = libssh2_sftp_write(handle, buf + off, static_cast<std::size_t>(n - off));
-          if (w < 0) throw SFTPError("Не удалось передать файл");
-          off += w;
-          sent += w;
-        }
-      }
-      auto now = std::chrono::steady_clock::now();
-      if (on_progress && (sent >= size || now - last >= std::chrono::milliseconds(50))) {
-        last = now;
-        on_progress(sent, size ? size : sent);
-      }
-    }
-  } catch (const TransferCancelled&) {
-    if (handle) libssh2_sftp_close(handle);
-    file.close();
-    if (download) {
-      std::error_code ec;
-      std::filesystem::remove(local, ec);
-    } else if (sftp) {
-      libssh2_sftp_unlink(sftp, remote.c_str());
-    }
-    throw;
-  } catch (...) {
-    if (handle) libssh2_sftp_close(handle);
-    throw;
-  }
-  if (handle) libssh2_sftp_close(handle);
+  temporary.publish(path, true, expected_mtime, cancel_);
 }
 
 }  // namespace fatty

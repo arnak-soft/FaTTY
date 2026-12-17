@@ -1,6 +1,5 @@
 #include "ui/run_controller.hpp"
 
-#include "app/quirks.hpp"
 #include "core/util.hpp"
 #include "ui/theme.hpp"
 
@@ -19,13 +18,21 @@ bool RunController::is_occupied() const {
   return false;
 }
 
-std::string RunController::queue_suffix() const {
-  if (run_queue_.empty()) return {};
-  return "  •  очередь: " + std::to_string(run_queue_.size()) + queue_quirk_suffix(run_queue_.size());
+void RunController::pause_queue() {
+  queue_paused_ = true;
+  if (host_.queue_changed) host_.queue_changed();
+}
+
+void RunController::continue_queue() {
+  if (is_occupied() || !queue_paused_) return;
+  queue_paused_ = false;
+  pump_run_queue();
 }
 
 void RunController::clear_run_queue() {
   run_queue_.clear();
+  queue_paused_ = false;
+  if (host_.queue_changed) host_.queue_changed();
 }
 
 void RunController::enqueue_job(QueuedJob job, const std::string& label) {
@@ -34,19 +41,20 @@ void RunController::enqueue_job(QueuedJob job, const std::string& label) {
   if (host_.append_output) {
     host_.append_output("В очередь: " + label + " (" + std::to_string(run_queue_.size()) + ")\n", &meta);
   }
-  if (host_.set_status && host_.busy_label) {
-    host_.set_status(*host_.busy_label + queue_suffix());
-  }
+  if (host_.queue_changed) host_.queue_changed();
 }
 
 void RunController::pump_run_queue() {
   if (host_.bundle_active && host_.bundle_active()) return;
-  if (run_queue_.empty()) {
+  if (run_queue_.empty() || queue_paused_) {
+    if (run_queue_.empty()) queue_paused_ = false;
+    if (host_.queue_changed) host_.queue_changed();
     if (host_.set_busy) host_.set_busy(false);
     return;
   }
   auto job = std::move(run_queue_.front());
   run_queue_.pop_front();
+  if (host_.queue_changed) host_.queue_changed();
   if (job.type == QueuedJob::Type::Bundle) {
     if (host_.start_bundle) {
       host_.start_bundle(job.server, job.bundle_id, job.bundle_name, std::move(job.bundle_cmds), job.interval_sec);
@@ -65,7 +73,7 @@ void RunController::pump_run_queue() {
 void RunController::run_bundle(const Server& server, const std::string& bundle_id, const std::string& bundle_name,
                                std::vector<Command> cmds, int interval_sec) {
   if (cmds.empty()) return;
-  if (is_occupied()) {
+  if (is_occupied() || queue_paused_) {
     QueuedJob job;
     job.type = QueuedJob::Type::Bundle;
     job.server = server;
@@ -86,7 +94,7 @@ void RunController::run_command(const Server& server, const std::string& command
                                 std::function<void(int code, std::string status)> on_done, std::string working_dir,
                                 bool cd_before_run, std::string_view remote_shell) {
   const bool chained = static_cast<bool>(on_done);
-  if (is_occupied() && !chained) {
+  if ((is_occupied() || queue_paused_) && !chained) {
     QueuedJob job;
     job.type = QueuedJob::Type::Command;
     job.server = server;
@@ -124,7 +132,7 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
     auto dir = trim(working_dir);
     if (!dir.empty()) cwd = dir;
   }
-  if (host_.set_status && host_.busy_label) host_.set_status(*host_.busy_label + queue_suffix());
+  if (host_.set_status && host_.busy_label) host_.set_status(*host_.busy_label);
   const wxColour meta = Theme::meta();
   if (host_.append_output) {
     host_.append_output("\n" + std::string(60, '-') + "\n", &meta);
@@ -176,7 +184,7 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
                                      post([append, chunk] { append(chunk, nullptr); });
                                    }
                                  },
-                                 cwd, shell);
+                                 cwd, shell, true, false);
       code = result.exit_code;
       status = status_from_exit(code);
       if (!result.cwd.empty()) new_cwd = result.cwd;
@@ -188,8 +196,13 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
           append("\n← код выхода " + std::to_string(code) + "  •  " + when + "\n", &col);
         });
       }
+    } catch (const SSHConnectionError& exc) {
+      status = "connection_error";
+      error = exc.what();
     } catch (const std::exception& exc) {
       error = exc.what();
+    }
+    if (!error.empty()) {
       if (host.append_output) {
         const wxColour err = Theme::err();
         post([append = host.append_output, error, err] { append("\n" + error + "\n", &err); });
@@ -219,7 +232,16 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
       e.output = truncated ? ("…\n" + captured) : captured;
       journal->append(e);
     }
-    post([this, alive, host, srv, title, code, status, error, new_cwd, on_done, kind] {
+    if (running) running->store(false);
+    guard.flag.reset();
+    auto status_title = title;
+    if (kind == "quick") {
+      const auto first_line = command.substr(0, command.find('\n'));
+      const auto preview = wxString::FromUTF8(first_line);
+      const auto shortened = preview.size() > 70 ? preview.Left(69) + L"…" : preview;
+      status_title += " — " + std::string(shortened.utf8_string());
+    }
+    post([this, alive, host, srv, title, status_title, code, status, error, new_cwd, on_done, kind] {
       if (!alive || !alive->load()) return;
       if (host.remote_cwd && !new_cwd.empty()) (*host.remote_cwd)[srv.id] = new_cwd;
       if (host.update_cwd_label) host.update_cwd_label();
@@ -229,22 +251,12 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
         return;
       }
       if (host.on_command_finished) host.on_command_finished(title, srv.name, status, kind);
-      if (!run_queue_.empty()) {
-        if (host.set_status && host.busy_label) {
-          host.set_status(
-              "Готово  •  код " +
-              (status == "error" && code == 1 && !error.empty() ? std::string("—") : std::to_string(code)) + "  •  " +
-              title + queue_suffix());
-        }
-        pump_run_queue();
-        return;
+      if (host.set_status) {
+        auto result = run_result_label(status);
+        if (error.empty() && code != 0 && status == "failed") result += " (код " + std::to_string(code) + ")";
+        host.set_status(result + " · " + srv.name + " · " + status_title);
       }
-      if (host.set_busy) host.set_busy(false);
-      if (host.set_status && host.busy_label) {
-        host.set_status("Готово  •  код " +
-                        (status == "error" && code == 1 && !error.empty() ? std::string("—") : std::to_string(code)) +
-                        "  •  " + title);
-      }
+      pump_run_queue();
     });
   }).detach();
 }

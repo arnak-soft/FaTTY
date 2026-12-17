@@ -2484,11 +2484,11 @@ ExportChoice ask_export_options(wxWindow* parent, const Config& config, const st
 }
 
 bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& message, const wxString& accept_label,
-                 bool accept_default, BtnIcon accept_icon) {
+                 bool accept_default, BtnIcon accept_icon, const wxString& details) {
   class Dlg : public wxDialog {
    public:
     Dlg(wxWindow* parent, const wxString& title, const wxString& message, const wxString& accept_label,
-        bool accept_default, BtnIcon accept_icon)
+        bool accept_default, BtnIcon accept_icon, const wxString& details)
         : wxDialog(parent, wxID_ANY, title) {
       bind_escape_close(this);
       auto* body = new wxPanel(this);
@@ -2505,6 +2505,12 @@ bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& messag
       btns->Add(cancel);
       auto* root = new wxBoxSizer(wxVERTICAL);
       root->Add(msg, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+      if (!details.empty()) {
+        auto* preview = new wxTextCtrl(body, wxID_ANY, details, wxDefaultPosition, FromDIP(wxSize(460, 180)),
+                                       wxTE_MULTILINE | wxTE_READONLY | wxHSCROLL);
+        style_text(preview, true);
+        root->Add(preview, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+      }
       root->Add(btns, 0, wxEXPAND | wxALL, 16);
       body->SetSizer(root);
       auto* outer = new wxBoxSizer(wxVERTICAL);
@@ -2516,7 +2522,7 @@ bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& messag
       accept->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
     }
   };
-  Dlg dlg(parent, title, message, accept_label, accept_default, accept_icon);
+  Dlg dlg(parent, title, message, accept_label, accept_default, accept_icon, details);
   return dlg.ShowModal() == wxID_OK;
 }
 

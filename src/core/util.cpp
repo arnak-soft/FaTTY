@@ -166,6 +166,12 @@ void atomic_write_text(const std::filesystem::path& path, std::string_view text)
     if (!text.empty() && text.back() != '\n') {
       out.put('\n');
     }
+    out.close();
+    if (!out) {
+      std::error_code cleanup_error;
+      std::filesystem::remove(tmp, cleanup_error);
+      throw std::runtime_error("Не удалось полностью записать файл: " + path.string());
+    }
   }
   std::error_code ec;
   std::filesystem::rename(tmp, path, ec);

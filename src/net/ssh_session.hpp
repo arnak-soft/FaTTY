@@ -19,6 +19,11 @@ struct RunResult {
   std::string cwd;
 };
 
+class SSHConnectionError : public SSHError {
+ public:
+  using SSHError::SSHError;
+};
+
 class SSHSession {
  public:
   using OutputCb = std::function<void(const std::string&)>;
@@ -31,7 +36,7 @@ class SSHSession {
   void cancel();
   RunResult run(const Server& server, const std::string& command, int timeout_sec, bool login_shell,
                 const OutputCb& on_output, const std::string& cwd = "", std::string_view shell = "bash",
-                bool echo_local = true);
+                bool echo_local = true, bool reset_cancel = true);
 
  private:
   std::atomic<bool> cancel_{false};

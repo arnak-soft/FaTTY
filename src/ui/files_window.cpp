@@ -15,6 +15,9 @@
 #include <wx/msgdlg.h>
 #include <wx/panel.h>
 #include <wx/sizer.h>
+#include <wx/choicdlg.h>
+#include <wx/weakref.h>
+#include <algorithm>
 #include <wx/stattext.h>
 #include <wx/textdlg.h>
 #include <wx/textctrl.h>
@@ -148,7 +151,6 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
 FilesWindow::~FilesWindow() {
   alive_->store(false);
   session_->cancel_transfer();
-  session_->close();
 }
 
 void FilesWindow::set_busy(bool busy) {
@@ -271,6 +273,8 @@ void FilesWindow::open_selected_for_edit() {
     return;
   }
   set_busy(true);
+  session_->prepare_transfer();
+  gauge_->SetValue(0);
   status_->SetLabel(L"Чтение…");
   auto alive = alive_;
   auto session = session_;
@@ -284,8 +288,7 @@ void FilesWindow::open_selected_for_edit() {
       bytes = session->read_file(name, size, [this, alive](long long sent, long long total) {
         wxTheApp->CallAfter([this, alive, sent, total] {
           if (!alive->load()) return;
-          gauge_->SetRange(static_cast<int>(total > 0 ? total : 1));
-          gauge_->SetValue(static_cast<int>(sent > total ? total : sent));
+          update_progress(sent, total);
         });
       });
     } catch (const std::exception& exc) {
@@ -303,57 +306,60 @@ void FilesWindow::open_selected_for_edit() {
         wxMessageBox(wxString::FromUTF8(decoded.error), L"Файлы", wxOK | wxICON_WARNING, this);
         return;
       }
-      FileEditorDialog dlg(this, wxString::FromUTF8("Файл: " + name), decoded.view);
-      if (dlg.ShowModal() != wxID_OK || !dlg.saved) return;
-      const long long expected = bytes.mtime > 0 ? bytes.mtime : mtime;
-      save_edited_file(name, std::move(dlg.result_bytes), expected, false);
+      const auto expected = bytes.mtime > 0 ? bytes.mtime : mtime;
+      FileEditorDialog dlg(this, L"Редактор — " + wxString::FromUTF8(name), decoded.view,
+                           [this, name, expected](FileEditorDialog& editor, std::string payload, bool force) {
+        save_edited_file(editor, name, std::move(payload), expected, force);
+      });
+      dlg.ShowModal();
     });
   }).detach();
 }
 
-void FilesWindow::save_edited_file(const std::string& name, std::string payload, long long expected_mtime,
-                                   bool force) {
-  if (busy_) return;
+void FilesWindow::save_edited_file(FileEditorDialog& editor, const std::string& name, std::string payload,
+                                  long long expected_mtime, bool force) {
   set_busy(true);
+  session_->prepare_transfer();
+  gauge_->SetValue(0);
   status_->SetLabel(L"Сохранение…");
   auto alive = alive_;
   auto session = session_;
+  auto dialog = std::make_shared<wxWeakRef<FileEditorDialog>>(&editor);
   const long long expect = force ? -1 : expected_mtime;
-  std::thread([this, alive, session, name, payload = std::move(payload), expect, expected_mtime]() mutable {
-    std::string write_err;
+  std::thread([this, alive, session, dialog, name, payload = std::move(payload), expect] {
+    std::string error;
+    bool conflict = false;
     try {
       session->write_file(name, payload, expect, [this, alive](long long sent, long long total) {
         wxTheApp->CallAfter([this, alive, sent, total] {
-          if (!alive->load()) return;
-          gauge_->SetRange(static_cast<int>(total > 0 ? total : 1));
-          gauge_->SetValue(static_cast<int>(sent > total ? total : sent));
+          if (alive->load()) update_progress(sent, total);
         });
       });
+    } catch (const RemoteFileChanged& exc) {
+      conflict = true;
+      error = exc.what();
     } catch (const std::exception& exc) {
-      write_err = exc.what();
+      error = exc.what();
     }
-    wxTheApp->CallAfter([this, alive, write_err, name, payload = std::move(payload), expected_mtime]() mutable {
+    wxTheApp->CallAfter([this, alive, dialog, error, conflict] {
       if (!alive->load()) return;
       set_busy(false);
-      if (write_err.empty()) {
-        status_->SetLabel(L"Сохранено");
+      status_->SetLabel(error.empty() ? L"Сохранено" : L"Файл не сохранён");
+      if (error.empty()) {
         try {
           refresh();
-        } catch (...) {
+        } catch (const std::exception& exc) {
+          status_->SetLabel(L"Сохранено. Список не обновлён: " + wxString::FromUTF8(exc.what()));
         }
-        return;
       }
-      if (write_err.find("изменился") != std::string::npos) {
-        if (ask_confirm(this, L"Файлы",
-                        L"Файл на сервере изменился с момента открытия.\nПерезаписать своей версией?",
-                        L"Перезаписать", false)) {
-          save_edited_file(name, std::move(payload), expected_mtime, true);
-        }
-        return;
-      }
-      wxMessageBox(wxString::FromUTF8(write_err), L"Файлы", wxOK | wxICON_ERROR, this);
+      if (auto* editor = dialog->get()) editor->save_finished(error, conflict);
     });
   }).detach();
+}
+
+void FilesWindow::update_progress(long long sent, long long total) {
+  gauge_->SetValue(total > 0 ? static_cast<int>(100.0 * std::clamp(
+      static_cast<double>(sent) / static_cast<double>(total), 0.0, 1.0)) : 0);
 }
 
 void FilesWindow::download_selected() {
@@ -363,8 +369,10 @@ void FilesWindow::download_selected() {
   auto& ent = *ent_ptr;
   wxFileDialog dlg(this, L"Сохранить как", L"", wxString::FromUTF8(ent.name), L"All|*.*", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
   if (dlg.ShowModal() != wxID_OK) return;
-  auto dest = std::filesystem::path(dlg.GetPath().utf8_string());
+  auto dest = std::filesystem::path(dlg.GetPath().ToStdWstring());
   set_busy(true);
+  session_->prepare_transfer();
+  gauge_->SetValue(0);
   status_->SetLabel(L"Скачивание…");
   auto alive = alive_;
   auto session = session_;
@@ -374,8 +382,7 @@ void FilesWindow::download_selected() {
       session->download(name, dest, size, [this, alive](long long sent, long long total) {
         wxTheApp->CallAfter([this, alive, sent, total] {
           if (!alive->load()) return;
-          gauge_->SetRange(static_cast<int>(total > 0 ? total : 1));
-          gauge_->SetValue(static_cast<int>(sent > total ? total : sent));
+          update_progress(sent, total);
         });
       });
     } catch (const std::exception& exc) {
@@ -394,33 +401,72 @@ void FilesWindow::upload() {
   if (busy_) return;
   wxFileDialog dlg(this, L"Загрузить", L"", L"", L"All|*.*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
   if (dlg.ShowModal() != wxID_OK) return;
-  auto local = std::filesystem::path(dlg.GetPath().utf8_string());
-  auto remote = local.filename().string();
+  auto local = std::filesystem::path(dlg.GetPath().ToStdWstring());
+  const auto remote = local.filename().u8string();
+  upload_file(local, std::string(remote.begin(), remote.end()), false);
+}
+
+void FilesWindow::upload_file(const std::filesystem::path& local, const std::string& name, bool replace) {
   set_busy(true);
+  session_->prepare_transfer();
+  gauge_->SetValue(0);
   status_->SetLabel(L"Загрузка…");
   auto alive = alive_;
   auto session = session_;
-  std::thread([this, alive, session, local, remote] {
-    std::string err;
+  std::thread([this, alive, session, local, name, replace] {
+    std::string error;
+    bool exists = false;
     try {
-      session->upload(local, remote, [this, alive](long long sent, long long total) {
+      session->upload(local, name, [this, alive](long long sent, long long total) {
         wxTheApp->CallAfter([this, alive, sent, total] {
-          if (!alive->load()) return;
-          gauge_->SetRange(static_cast<int>(total > 0 ? total : 1));
-          gauge_->SetValue(static_cast<int>(sent > total ? total : sent));
+          if (alive->load()) update_progress(sent, total);
         });
-      });
+      }, replace);
+    } catch (const RemoteFileExists&) {
+      exists = true;
     } catch (const std::exception& exc) {
-      err = exc.what();
+      error = exc.what();
     }
-    wxTheApp->CallAfter([this, alive, err] {
+    wxTheApp->CallAfter([this, alive, local, name, error, exists] {
       if (!alive->load()) return;
       set_busy(false);
-      if (err.empty()) {
-        status_->SetLabel(L"Загружено");
+      if (exists) {
+        status_->SetLabel(L"Файл уже есть на сервере");
+        const auto full_path = wxString::FromUTF8(posix_join(session_->remote_cwd, name));
+        wxArrayString choices;
+        choices.Add(L"Заменить");
+        choices.Add(L"Сохранить под другим именем");
+        wxSingleChoiceDialog choice(this, full_path + L"\n\nФайл уже существует. Выберите действие.",
+                                    L"Загрузка файла", choices);
+        choice.SetSelection(1);
+        if (choice.ShowModal() != wxID_OK) return;
+        if (choice.GetSelection() == 0) {
+          upload_file(local, name, true);
+          return;
+        }
+        wxTextEntryDialog rename(this, L"Новое имя файла", L"Сохранить под другим именем",
+                                 wxString::FromUTF8(name));
+        while (rename.ShowModal() == wxID_OK) {
+          const auto alternative = std::string(rename.GetValue().utf8_string());
+          if (!trim(alternative).empty() && alternative != "." && alternative != ".." &&
+              alternative.find_first_of("/\\") == std::string::npos) {
+            upload_file(local, alternative, false);
+            return;
+          }
+          wxMessageBox(L"Введите имя файла без разделителей пути.", L"Загрузка файла", wxOK | wxICON_WARNING, this);
+        }
+        return;
+      }
+      if (!error.empty()) {
+        status_->SetLabel(L"Файл не загружен");
+        wxMessageBox(wxString::FromUTF8(error), L"Файлы", wxOK | wxICON_ERROR, this);
+        return;
+      }
+      status_->SetLabel(L"Загружено");
+      try {
         refresh();
-      } else {
-        wxMessageBox(wxString::FromUTF8(err), L"Файлы", wxOK | wxICON_ERROR, this);
+      } catch (const std::exception& exc) {
+        status_->SetLabel(L"Загружено. Список не обновлён: " + wxString::FromUTF8(exc.what()));
       }
     });
   }).detach();

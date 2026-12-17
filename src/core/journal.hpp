@@ -58,6 +58,7 @@ std::string now_iso();
 std::string format_duration(double seconds);
 std::string status_from_exit(int code);
 std::string status_label(const std::string& status);
+std::string run_result_label(const std::string& status);
 std::string kind_label(const std::string& kind);
 /// Секунды с finished_at (или started_at). −1, если время неизвестно.
 double journal_age_sec(const JournalEntry& entry);

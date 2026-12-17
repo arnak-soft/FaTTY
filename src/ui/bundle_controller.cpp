@@ -34,7 +34,7 @@ void BundleController::tick_waiting() {
                         std::to_string(index_ + 1) + "/" + std::to_string(cmds_.size());
   }
   if (host_.set_status && host_.busy_label && host_.runs) {
-    host_.set_status(*host_.busy_label + host_.runs->queue_suffix());
+    host_.set_status(*host_.busy_label);
   }
 }
 
@@ -80,7 +80,7 @@ void BundleController::run_step() {
                         std::to_string(cmds_.size()) + "): " + c.name;
   }
   if (host_.set_status && host_.busy_label) {
-    host_.set_status(*host_.busy_label + (host_.runs ? host_.runs->queue_suffix() : std::string{}));
+    host_.set_status(*host_.busy_label);
   }
   if (!host_.run_step) return;
   host_.run_step(server_, c, [this](int code, std::string status) {
@@ -127,7 +127,7 @@ void BundleController::schedule_wait() {
                         std::to_string(index_ + 1) + "/" + std::to_string(cmds_.size());
   }
   if (host_.set_status && host_.busy_label && host_.runs) {
-    host_.set_status(*host_.busy_label + host_.runs->queue_suffix());
+    host_.set_status(*host_.busy_label);
   }
 }
 
@@ -183,13 +183,12 @@ void BundleController::finish(const std::string& reason) {
   const wxColour meta = Theme::meta();
   if (host_.append_output) host_.append_output("Связка «" + name_ + "»: " + reason + "\n", &meta);
   if (host_.on_finished) host_.on_finished(finished_id, finished_name, reason);
-  if (host_.runs && host_.runs->has_queue() && reason != "прервано") {
-    if (host_.set_status) host_.set_status("Связка «" + name_ + "»: " + reason + host_.runs->queue_suffix());
-    host_.runs->pump_run_queue();
-    return;
+  std::string status = reason == "готово" ? "ok" : (reason == "прервано" ? "cancelled" : last_status_);
+  if (host_.set_status) {
+    host_.set_status(run_result_label(status) + " · " + server_.name + " · " + finished_name);
   }
-  if (host_.set_busy) host_.set_busy(false);
-  if (host_.set_status) host_.set_status("Связка «" + name_ + "»: " + reason);
+  if (host_.runs) host_.runs->pump_run_queue();
+  else if (host_.set_busy) host_.set_busy(false);
 }
 
 }  // namespace fatty

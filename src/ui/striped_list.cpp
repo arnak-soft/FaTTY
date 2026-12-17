@@ -469,7 +469,7 @@ void StripedListCtrl::Body::on_mouse(wxMouseEvent& e) {
   SetFocus();
   const int row = hit_row(e.GetY());
   if (row < 0) {
-    if (e.LeftDown()) owner_->select_only(-1, false);
+    if (e.LeftDown()) owner_->select_only(-1, true);
     return;
   }
   if (e.RightUp()) {
@@ -806,6 +806,7 @@ void StripedListCtrl::MoveColumn(int from, int to_before) {
 }
 
 void StripedListCtrl::select_only(long row, bool notify) {
+  const auto previous = notify && row < 0 ? GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED) : wxNOT_FOUND;
   for (auto& item : rows_) item.selected = false;
   if (row >= 0 && row < GetItemCount()) {
     rows_[static_cast<std::size_t>(row)].selected = true;
@@ -815,6 +816,12 @@ void StripedListCtrl::select_only(long row, bool notify) {
   }
   refresh_body();
   if (notify && row >= 0) emit_selected(row);
+  if (previous != wxNOT_FOUND) {
+    wxListEvent event(wxEVT_LIST_ITEM_DESELECTED, GetId());
+    event.SetEventObject(this);
+    event.SetIndex(previous);
+    ProcessWindowEvent(event);
+  }
 }
 
 void StripedListCtrl::toggle_select(long row) {

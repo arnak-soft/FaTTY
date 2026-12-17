@@ -22,6 +22,16 @@ class TransferCancelled : public SFTPError {
   TransferCancelled() : SFTPError("Передача прервана") {}
 };
 
+class RemoteFileExists : public SFTPError {
+ public:
+  using SFTPError::SFTPError;
+};
+
+class RemoteFileChanged : public SFTPError {
+ public:
+  using SFTPError::SFTPError;
+};
+
 struct RemoteEntry {
   std::string name;
   std::string path;
@@ -46,13 +56,15 @@ class SFTPSession {
   void connect(const Server& server, const std::string& start_path = ".");
   void close();
   void cancel_transfer();
+  void prepare_transfer() { cancel_ = false; }
   std::vector<RemoteEntry> listdir();
   void enter(const std::string& path);
   void go_up();
   void mkdir(const std::string& name);
   void remove(const RemoteEntry& entry);
   bool exists(const std::string& name);
-  void upload(const std::filesystem::path& local, const std::string& remote_name, ProgressCb on_progress);
+  void upload(const std::filesystem::path& local, const std::string& remote_name, ProgressCb on_progress,
+              bool replace = true);
   void download(const std::string& remote_name, const std::filesystem::path& local, long long size,
                 ProgressCb on_progress);
 
@@ -70,7 +82,7 @@ class SFTPSession {
   FileStat stat_name(const std::string& remote_name);
   /// Читает файл целиком в память (для встроенного редактора).
   FileBytes read_file(const std::string& remote_name, long long known_size = -1, ProgressCb on_progress = {});
-  /// Пишет байты как есть (TRUNC). Если expected_mtime >= 0 и mtime на сервере другой — SFTPError.
+  /// Записывает через временный файл. Если expected_mtime >= 0, проверяет версию перед заменой.
   void write_file(const std::string& remote_name, std::string_view data, long long expected_mtime = -1,
                   ProgressCb on_progress = {});
 
@@ -78,8 +90,6 @@ class SFTPSession {
 
  private:
   void chdir(const std::string& path);
-  void transfer(const std::string& local, const std::string& remote, bool download, long long size,
-                ProgressCb on_progress);
 
   std::mutex mutex_;
   std::atomic<bool> cancel_{false};

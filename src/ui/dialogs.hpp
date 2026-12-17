@@ -272,7 +272,7 @@ ExportChoice ask_export_options(wxWindow* parent, const Config& config,
                                 const std::string& preselect_server_id = {});
 // accept_default == false — Enter и Escape оставляют отказ. Кнопка согласия тогда без акцента.
 bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& message, const wxString& accept_label,
-                 bool accept_default, BtnIcon accept_icon = BtnIcon::Check);
+                 bool accept_default, BtnIcon accept_icon = BtnIcon::Check, const wxString& details = {});
 
 // PuTTY / WinSCP не найдены: не «Да/Нет», а скачать или указать файл.
 enum class MissingTool { Cancel, Download, Locate };

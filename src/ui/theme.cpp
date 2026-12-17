@@ -144,7 +144,7 @@ wxColour Theme::sorted_column(const wxColour& row_bg) {
 
 wxColour Theme::run_status(const std::string& status) {
   if (status == "ok") return ok();
-  if (status == "failed" || status == "error") return err();
+  if (status == "failed" || status == "error" || status == "connection_error") return err();
   if (status == "warn") return warn();
   return warn();
 }

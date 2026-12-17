@@ -17,6 +17,8 @@
 
 namespace fatty {
 
+class FileEditorDialog;
+
 /// Панель SFTP для одного VPS (встраивается; у каждого VPS своя).
 class FilesWindow : public wxPanel {
  public:
@@ -32,8 +34,11 @@ class FilesWindow : public wxPanel {
   void go_up();
   void download_selected();
   void open_selected_for_edit();
-  void save_edited_file(const std::string& name, std::string bytes, long long expected_mtime, bool force);
+  void save_edited_file(FileEditorDialog& editor, const std::string& name, std::string bytes,
+                        long long expected_mtime, bool force);
   void upload();
+  void upload_file(const std::filesystem::path& local, const std::string& name, bool replace);
+  void update_progress(long long sent, long long total);
   void show_list_context_menu(long row);
   void set_busy(bool busy);
   RemoteEntry* selected_file_entry();

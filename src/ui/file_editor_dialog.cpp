@@ -12,8 +12,8 @@
 
 namespace fatty {
 
-FileEditorDialog::FileEditorDialog(wxWindow* parent, const wxString& title, RemoteTextView view)
-    : PositionedDialog(parent, title, wxSize(720, 560)), view_(std::move(view)) {
+FileEditorDialog::FileEditorDialog(wxWindow* parent, const wxString& title, RemoteTextView view, Save save_file)
+    : PositionedDialog(parent, title, wxSize(720, 560)), view_(std::move(view)), save_(std::move(save_file)) {
   SetName(L"card-page");
   auto* body = new wxPanel(this);
   body->SetName(L"card-page");
@@ -28,6 +28,8 @@ FileEditorDialog::FileEditorDialog(wxWindow* parent, const wxString& title, Remo
 
   auto* save = accent_button(body, L"Сохранить", BtnIcon::Save);
   auto* cancel = make_button(body, L"Закрыть", BtnIcon::Cancel);
+  save_button_ = save;
+  close_button_ = cancel;
   auto* btns = new wxBoxSizer(wxHORIZONTAL);
   btns->Add(meta_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
   btns->Add(save, 0, wxRIGHT, FromDIP(8));
@@ -68,8 +70,8 @@ FileEditorDialog::FileEditorDialog(wxWindow* parent, const wxString& title, Remo
 void FileEditorDialog::update_meta() {
   wxString line = L"UTF-8 · ";
   line += wxString::FromUTF8(text_eol_label(view_.eol));
-  if (dirty_) line += L" · не сохранено";
-  else if (saved) line += L" · сохранено";
+  if (saving_) line += L" · сохранение…";
+  else if (dirty_) line += L" · не сохранено";
   meta_->SetLabel(line);
 }
 
@@ -79,6 +81,7 @@ bool FileEditorDialog::confirm_discard() {
 }
 
 void FileEditorDialog::on_save() {
+  if (saving_) return;
   const std::string normalized = normalize_editor_newlines(std::string(text_->GetValue().utf8_string()));
   const auto check = decode_remote_text(normalized);
   if (!check.ok) {
@@ -86,26 +89,49 @@ void FileEditorDialog::on_save() {
                  L"Редактор", wxOK | wxICON_WARNING, this);
     return;
   }
-  result_bytes = encode_remote_text(normalized, view_.eol);
+  auto result_bytes = encode_remote_text(normalized, view_.eol);
   const auto roundtrip = decode_remote_text(result_bytes);
   if (!roundtrip.ok || roundtrip.view.eol != view_.eol) {
     wxMessageBox(L"Не удалось подготовить файл с исходными переводами строк. Сохранение отменено.", L"Редактор",
                  wxOK | wxICON_WARNING, this);
     return;
   }
-  view_.display_utf8 = normalized;
-  dirty_ = false;
-  saved = true;
+  saving_ = true;
+  dirty_ = true;
+  text_->SetEditable(false);
+  save_button_->Disable();
+  close_button_->Disable();
   update_meta();
-  EndModal(wxID_OK);
+  save_(*this, std::move(result_bytes), false);
+}
+
+void FileEditorDialog::save_finished(const std::string& error, bool conflict) {
+  if (error.empty()) {
+    dirty_ = false;
+    EndModal(wxID_OK);
+    return;
+  }
+  if (conflict &&
+      ask_confirm(this, L"Файл изменился", wxString::FromUTF8(error) + L"\n\nПерезаписать своей версией?",
+                  L"Перезаписать", false)) {
+    const auto text = normalize_editor_newlines(std::string(text_->GetValue().utf8_string()));
+    save_(*this, encode_remote_text(text, view_.eol), true);
+    return;
+  }
+  saving_ = false;
+  text_->SetEditable(true);
+  save_button_->Enable();
+  close_button_->Enable();
+  update_meta();
+  if (!conflict) wxMessageBox(wxString::FromUTF8(error), L"Файл не сохранён", wxOK | wxICON_ERROR, this);
 }
 
 void FileEditorDialog::on_close(wxCloseEvent& e) {
-  if (!confirm_discard()) {
+  if (e.CanVeto() && (saving_ || !confirm_discard())) {
     e.Veto();
     return;
   }
-  if (IsModal()) EndModal(saved ? wxID_OK : wxID_CANCEL);
+  if (IsModal()) EndModal(wxID_CANCEL);
   else e.Skip();
 }
 

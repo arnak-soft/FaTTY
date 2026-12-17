@@ -5,19 +5,17 @@
 
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
+#include <functional>
 #include <string>
 
 namespace fatty {
 
-/// Простой текстовый редактор удалённого файла. Байты на диск/SFTP не пишет —
-/// возвращает UTF-8 с исходным стилем EOL после «Сохранить».
 class FileEditorDialog : public PositionedDialog {
  public:
-  FileEditorDialog(wxWindow* parent, const wxString& title, RemoteTextView view);
+  using Save = std::function<void(FileEditorDialog&, std::string, bool)>;
 
-  bool saved = false;
-  /// Готовые байты для `write_file` (с исходным LF/CRLF/CR).
-  std::string result_bytes;
+  FileEditorDialog(wxWindow* parent, const wxString& title, RemoteTextView view, Save save);
+  void save_finished(const std::string& error, bool conflict);
 
  private:
   void update_meta();
@@ -26,9 +24,13 @@ class FileEditorDialog : public PositionedDialog {
   bool confirm_discard();
 
   RemoteTextView view_;
+  Save save_;
   wxTextCtrl* text_{};
   wxStaticText* meta_{};
+  wxWindow* save_button_{};
+  wxWindow* close_button_{};
   bool dirty_ = false;
+  bool saving_ = false;
 };
 
 }  // namespace fatty

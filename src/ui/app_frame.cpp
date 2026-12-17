@@ -212,6 +212,12 @@ AppFrame::AppFrame(Config config, SessionVault vault)
         }
       }
     }
+    if (!closing_for_install_ && !persist() && e.CanVeto() &&
+        !ask_confirm(this, L"Выход", L"Изменения не сохранены.\n" + wxString::FromUTF8(config_save_error_) +
+                     L"\n\nВыйти без сохранения?", L"Выйти без сохранения", false)) {
+      e.Veto();
+      return;
+    }
     if (busy_ && session_) session_->cancel();
     if (bundle_run_) bundle_run_->cancel();
     if (runs_) runs_->clear_run_queue();
@@ -230,7 +236,6 @@ AppFrame::AppFrame(Config config, SessionVault vault)
     for (int waited = 0; health_ && health_->worker_busy() && waited < 3000; waited += 20) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
-    persist();
     e.Skip();
   });
   Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
@@ -245,7 +250,8 @@ AppFrame::AppFrame(Config config, SessionVault vault)
       }
     }
     if (e.GetKeyCode() == WXK_F5) {
-      request_saved_runs();
+      if (workspace_mode_ == WorkspaceMode::Commands) request_saved_runs();
+      else e.Skip();
       return;
     }
     if (e.GetKeyCode() == WXK_F2) {
@@ -472,7 +478,7 @@ void AppFrame::build_ui() {
   auto* run_pair = new wxPanel(groups_page, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
   run_pair->SetName(L"card-page");
   run_pair->SetBackgroundColour(Theme::elevated());
-  stop_btn_ = make_button(run_pair, L"Стоп", BtnIcon::Stop);
+  stop_btn_ = make_button(run_pair, L"Остановить текущий", BtnIcon::Stop);
   run_btn_ = accent_button(run_pair, L"Запустить", BtnIcon::Play);
   run_btn_->SetToolTip(L"F5, Enter или двойной клик");
   stop_btn_->Enable(false);
@@ -510,7 +516,8 @@ void AppFrame::build_ui() {
   auto* bsteps = make_button(bundles_page, L"По шагам", BtnIcon::List);
   auto* bdel = make_button(bundles_page, L"Удалить", BtnIcon::Trash);
   auto* brun = make_button(bundles_page, L"Запустить связку", BtnIcon::Play);
-  bundles_stop_btn_ = make_button(bundles_page, L"Стоп", BtnIcon::Stop);
+  bundle_run_btn_ = brun;
+  bundles_stop_btn_ = make_button(bundles_page, L"Остановить текущий", BtnIcon::Stop);
   bundles_stop_btn_->Enable(false);
   add_btn(bbtns, badd);
   add_btn(bbtns, bedit);
@@ -551,7 +558,13 @@ void AppFrame::build_ui() {
                     : i == 2 ? L"Резервные копии VPS (Ctrl+B)"
                              : L"Файлы выбранного VPS по SFTP");
     mode_btns_.push_back(btn);
-    mode_row->Add(btn, 0, wxRIGHT, gap);
+    mode_row->Add(btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
+    if (mode == WorkspaceMode::Health) {
+      health_alert_count_ = new wxStaticText(right, wxID_ANY, L"", wxDefaultPosition,
+                                             FromDIP(wxSize(30, -1)), wxALIGN_CENTER | wxST_NO_AUTORESIZE);
+      health_alert_count_->SetMinSize(FromDIP(wxSize(30, -1)));
+      mode_row->Add(health_alert_count_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
+    }
     btn->Bind(wxEVT_BUTTON, [this, mode](wxCommandEvent&) { set_workspace_mode(mode); });
   }
   if (mode_btns_.size() > static_cast<std::size_t>(WorkspaceMode::Health)) {
@@ -562,6 +575,7 @@ void AppFrame::build_ui() {
   qrow->Add(new wxStaticText(commands_workspace_, wxID_ANY, L"Разовая команда:"), 0, wxALIGN_CENTER_VERTICAL);
   quick_ = new wxTextCtrl(commands_workspace_, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
   auto* qrun = make_button(commands_workspace_, L"Выполнить", BtnIcon::Play);
+  quick_run_btn_ = qrun;
   quick_->SetMinSize(wxSize(-1, qrun->GetBestSize().GetHeight()));
   qrow->Add(quick_, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, pad);
   qrow->Add(qrun, 0, wxALIGN_CENTER_VERTICAL);
@@ -673,8 +687,32 @@ void AppFrame::build_ui() {
   busy_gauge_ = new wxGauge(status_bar, wxID_ANY, 100, wxDefaultPosition, FromDIP(wxSize(120, 12)),
                             wxGA_HORIZONTAL | wxGA_SMOOTH);
   busy_gauge_->Hide();
+  config_save_notice_ = new wxStaticText(status_bar, wxID_ANY, L"Изменения не сохранены",
+                                        wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+  config_retry_btn_ = make_button(status_bar, L"Повторить", BtnIcon::Refresh);
+  config_save_notice_->Hide();
+  config_retry_btn_->Hide();
+  config_retry_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    if (!persist()) wxMessageBox(wxString::FromUTF8(config_save_error_), L"Изменения не сохранены",
+                                 wxOK | wxICON_ERROR, this);
+  });
+  queue_btn_ = make_button(status_bar, L"Очередь", BtnIcon::List);
+  queue_btn_->Disable();
+  queue_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    if (!runs_ || !runs_->has_queue()) return;
+    wxMenu menu;
+    auto* resume = menu.Append(wxID_ANY, L"Продолжить очередь");
+    resume->Enable(runs_->queue_paused() && !busy_);
+    auto* clear = menu.Append(wxID_ANY, L"Очистить очередь");
+    menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { runs_->continue_queue(); }, resume->GetId());
+    menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { runs_->clear_run_queue(); }, clear->GetId());
+    show_themed_menu(queue_btn_, &menu, queue_btn_->ClientToScreen(wxPoint(0, queue_btn_->GetSize().y)));
+  });
   auto* sbs = new wxBoxSizer(wxHORIZONTAL);
   sbs->Add(status_, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, pad);
+  sbs->Add(config_save_notice_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
+  sbs->Add(config_retry_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
+  sbs->Add(queue_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   sbs->Add(busy_gauge_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   status_bar->SetSizer(sbs);
   status_bar->SetMinSize(wxSize(-1, FromDIP(26)));
@@ -704,7 +742,7 @@ void AppFrame::build_ui() {
 
   server_search_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) {
     server_filter_ = trim(std::string(server_search_->GetValue().utf8_string()));
-    refresh_servers();
+    refresh_servers({}, true);
   });
   server_archive_cb_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
     show_archived_servers_ = server_archive_cb_->GetValue();
@@ -713,13 +751,16 @@ void AppFrame::build_ui() {
     }
     refresh_servers();
   });
-  servers_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) {
+  auto refresh_server_context = [this](wxListEvent&) {
+    server_selection_required_ = selected_server() == nullptr;
     reset_quick_history_nav();
     rebuild_group_tabs();
     refresh_commands();
     activate_shell_for_selected();
     sync_mode_panels_to_server();
-  });
+  };
+  servers_->Bind(wxEVT_LIST_ITEM_SELECTED, refresh_server_context);
+  servers_->Bind(wxEVT_LIST_ITEM_DESELECTED, refresh_server_context);
   servers_->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent&) {
     auto* s = selected_server();
     if (!s) return;
@@ -831,7 +872,7 @@ void AppFrame::build_ui() {
     request_saved_runs();
   });
   auto on_stop = [this](wxCommandEvent&) {
-    if (runs_) runs_->clear_run_queue();
+    if (runs_) runs_->pause_queue();
     if (bundle_run_ && bundle_run_->active()) {
       bundle_run_->cancel();
       if (session_) {
@@ -849,9 +890,12 @@ void AppFrame::build_ui() {
     auto* s = selected_server();
     auto cmd = trim(std::string(quick_->GetValue().utf8_string()));
     if (!s || cmd.empty()) return;
-    if (config_.settings.confirm_before_run &&
-        !ask_confirm(this, L"Запуск", L"Выполнить разовую команду?", L"Запустить", true, BtnIcon::Play))
-      return;
+    if (config_.settings.confirm_before_run) {
+      const auto target = wxString::FromUTF8(s->name + " · " + s->username + "@" + s->host + ":" +
+                                             std::to_string(s->port));
+      if (!ask_confirm(this, L"Разовая команда", L"VPS: " + target, L"Запустить", false,
+                       BtnIcon::Play, wxString::FromUTF8(cmd))) return;
+    }
     push_quick_history(cmd);
     run_command(*s, cmd, config_.settings.default_command_timeout, true, "разовая команда", "", "quick");
     quick_->ChangeValue(wxEmptyString);
@@ -1035,13 +1079,14 @@ void AppFrame::ensure_mode_panels() {
 }
 
 void AppFrame::open_files_for_selected() {
+  if (!files_host_) return;
   auto* s = selected_server();
-  if (!s || !files_host_) {
-    if (!s) wxMessageBox(L"Сначала выберите VPS.", L"Файлы");
-    return;
-  }
   for (auto& [id, win] : files_windows_) {
     if (win) win->Hide();
+  }
+  if (!s) {
+    files_host_->Layout();
+    return;
   }
   auto it = files_windows_.find(s->id);
   if (it != files_windows_.end() && it->second) {
@@ -1391,7 +1436,8 @@ bool AppFrame::files_busy() const {
   return false;
 }
 
-void AppFrame::request_close_for_install() {
+bool AppFrame::request_close_for_install() {
+  if (!persist()) return false;
   closing_for_install_ = true;
   if (session_) session_->cancel();
   if (health_) health_->stop();
@@ -1401,7 +1447,7 @@ void AppFrame::request_close_for_install() {
       dlg->EndModal(wxID_CANCEL);
     }
   }
-  Close(true);
+  return Close(true);
 }
 
 // Габариты запоминаем только в оконном режиме: в развёрнутом и свёрнутом
@@ -1413,7 +1459,7 @@ void AppFrame::track_window_state() {
   normal_geometry_ = window_geometry(this);
 }
 
-void AppFrame::persist() {
+bool AppFrame::persist() {
   track_window_state();
   if (!normal_geometry_.empty()) config_.settings.window_geometry = normal_geometry_;
   config_.settings.window_state = window_maximized_ ? "zoomed" : "normal";
@@ -1428,9 +1474,28 @@ void AppFrame::persist() {
   if (auto* c = selected_command()) config_.settings.last_command_id = c->id;
   try {
     save_config(config_, vault_);
-    maybe_run_backup();
-  } catch (...) {
+    config_save_error_.clear();
+  } catch (const std::exception& exc) {
+    config_save_error_ = exc.what();
   }
+  const bool saved = config_save_error_.empty();
+  config_save_notice_->Show(!saved);
+  config_retry_btn_->Show(!saved);
+  if (!saved) {
+    config_save_notice_->SetForegroundColour(Theme::err());
+    config_save_notice_->SetLabel(L"Изменения не сохранены: " + wxString::FromUTF8(config_save_error_));
+    config_save_notice_->SetToolTip(wxString::FromUTF8(config_save_error_));
+    config_retry_btn_->SetToolTip(wxString::FromUTF8(config_save_error_));
+  }
+  config_save_notice_->GetParent()->Layout();
+  if (saved) {
+    try {
+      maybe_run_backup();
+    } catch (const std::exception& exc) {
+      log_error(exc.what());
+    }
+  }
+  return saved;
 }
 
 std::string AppFrame::quick_history_key() {
@@ -1550,11 +1615,11 @@ void AppFrame::maybe_run_backup() {
   }
 }
 
-void AppFrame::refresh_servers(const std::string& keep_id) {
+void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) {
   std::string keep = keep_id;
   if (keep.empty()) {
     if (auto* s = selected_server()) keep = s->id;
-    else keep = config_.settings.last_server_id;
+    else if (!filter_changed && !server_selection_required_) keep = config_.settings.last_server_id;
   }
   servers_->DeleteAllItems();
   const std::string q = to_lower(server_filter_);
@@ -1614,7 +1679,9 @@ void AppFrame::refresh_servers(const std::string& keep_id) {
     if (s.id == keep) sel = row;
     ++row;
   }
-  if (sel < 0 && servers_->GetItemCount() > 0) sel = 0;
+  if ((filter_changed || !q.empty()) && sel < 0) server_selection_required_ = true;
+  if (sel < 0 && !server_selection_required_ && servers_->GetItemCount() > 0) sel = 0;
+  if (sel >= 0) server_selection_required_ = false;
   if (config_.servers.empty()) {
     servers_->set_empty_hint(L"Пока нет VPS.\nНажмите «Добавить».");
   } else if (servers_->GetItemCount() == 0) {
@@ -1634,7 +1701,7 @@ void AppFrame::refresh_servers(const std::string& keep_id) {
   rebuild_group_tabs();
   refresh_commands();
   apply_server_appearance();
-  if (health_panel_) health_panel_->reload();
+  sync_mode_panels_to_server();
   update_health_button();
   activate_shell_for_selected();
 }
@@ -1775,6 +1842,9 @@ void AppFrame::refresh_commands() {
   visible_command_ids_.clear();
   auto* s = selected_server();
   const std::string group = current_group_id();
+  run_btn_->Enable(s != nullptr);
+  quick_run_btn_->Enable(s != nullptr);
+  bundle_run_btn_->Enable(s != nullptr);
   if (!command_sort_by_.empty() &&
       (!s || s->id != command_sort_server_id_ || group != command_sort_group_id_)) {
     command_sort_by_.clear();
@@ -2429,6 +2499,7 @@ void AppFrame::shell_disconnect() {
 
 void AppFrame::set_busy(bool busy) {
   busy_ = busy;
+  update_queue_button();
   stop_btn_->Enable(busy);
   if (bundles_stop_btn_) bundles_stop_btn_->Enable(busy);
   for (wxWindow* w : busy_disable_) {
@@ -2511,10 +2582,10 @@ void AppFrame::init_run_controllers() {
   rh.bundle_active = [this] { return bundle_run_ && bundle_run_->active(); };
   rh.append_output = [this](const std::string& text, const wxColour* colour) { append_output(text, colour); };
   rh.set_busy = [this](bool v) { set_busy(v); };
+  rh.queue_changed = [this] { update_queue_button(); };
   rh.update_cwd_label = [this] { update_cwd_label(); };
   rh.set_status = [this](const std::string& text) {
-    const auto shown = maybe_joke_ready_status(text, config_.settings.ok_run_tally);
-    status_->SetLabel(wxString::FromUTF8(shown));
+    status_->SetLabel(wxString::FromUTF8(text));
   };
   rh.on_command_finished = [this](const std::string& title, const std::string& server_name,
                                   const std::string& status, const std::string& kind) {
@@ -2637,38 +2708,40 @@ void AppFrame::update_health_button() {
     if (s.health_enabled && !s.archived) enabled.push_back(s.id);
   }
   const auto alert = health_ ? health_fleet_alert(health_->snapshots(), enabled) : HealthFleetAlert{};
+  health_btn_->SetName(active ? L"accent" : L"");
+  health_btn_->Refresh();
+  health_alert_count_->SetForegroundColour(Theme::err());
+  const int count = alert.total();
+  health_alert_count_->SetLabel(count > 99 ? wxString(L"99+") :
+                               (count > 0 ? wxString::Format(L"%d", count) : wxString{}));
   if (alert.total() > 0) {
-    health_btn_->SetName(L"danger");
-    if (alert.total() == 1) {
-      health_btn_->SetLabel(alert.offline > 0 ? L"Состояние · нет связи" : L"Состояние · высокое");
-    } else {
-      health_btn_->SetLabel(wxString::Format(L"Состояние · %d", alert.total()));
-    }
-    wxString tip = L"Есть VPS с проблемой — откройте окно состояния.";
-    if (alert.crit > 0 && alert.offline > 0) {
-      tip = wxString::Format(L"Высокое: %d, нет связи: %d", alert.crit, alert.offline);
-    } else if (alert.crit > 0) {
-      tip = wxString::Format(L"Высокое заполнение или сбой: %d", alert.crit);
-    } else {
-      tip = wxString::Format(L"Нет связи: %d", alert.offline);
-    }
+    const auto tip = wxString::Format(L"Проблемы у VPS: %d. Нет связи: %d. Критических: %d.",
+                                      alert.total(), alert.offline, alert.crit);
+    health_alert_count_->SetToolTip(tip);
     health_btn_->SetToolTip(tip);
   } else {
-    health_btn_->SetName(active ? L"accent" : L"");
-    health_btn_->SetLabel(L"Состояние");
+    health_alert_count_->UnsetToolTip();
     health_btn_->SetToolTip(L"Состояние выбранного VPS (Ctrl+H)");
   }
-  health_btn_->Refresh();
-  if (auto* parent = health_btn_->GetParent()) parent->Layout();
+}
+
+void AppFrame::update_queue_button() {
+  if (!queue_btn_ || !runs_) return;
+  const auto pending = runs_->queue_size();
+  const auto label = pending == 0 ? wxString(L"Очередь") :
+      wxString::Format(runs_->queue_paused() ? L"Очередь на паузе · %zu" : L"Очередь · %zu", pending);
+  queue_btn_->SetLabel(label);
+  queue_btn_->Enable(pending > 0);
+  queue_btn_->GetParent()->Layout();
 }
 
 void AppFrame::update_busy_indicator() {
   if (!busy_) return;
   if (bundle_run_ && bundle_run_->waiting()) bundle_run_->tick_waiting();
+  if (!busy_) return;
   busy_gauge_->Pulse();
   auto secs = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - run_start_).count();
-  const std::string suffix = runs_ ? runs_->queue_suffix() : std::string{};
-  status_->SetLabel(wxString::FromUTF8(busy_label_ + "  •  " + std::to_string(secs) + " с" + suffix));
+  status_->SetLabel(wxString::FromUTF8(busy_label_ + "  •  " + std::to_string(secs) + " с"));
 }
 
 void AppFrame::update_cwd_label() {
@@ -2810,23 +2883,32 @@ void AppFrame::open_bundle_steps() {
 void AppFrame::start_bundle(const std::string& bundle_id_override) {
   Bundle* b = bundle_id_override.empty() ? selected_bundle() : config_.bundle_by_id(bundle_id_override);
   Server* s = b ? config_.server_by_id(b->server_id) : nullptr;
-  if (!s) s = selected_server();
   if (!s || !b) {
     wxMessageBox(L"Выберите VPS и связку.", L"Связка");
     return;
   }
   std::vector<Command> cmds;
   for (const auto& cid : b->command_ids) {
-    if (auto* c = config_.command_by_id(cid)) cmds.push_back(*c);
+    if (auto* c = config_.command_by_id(cid); c && c->server_id == s->id) cmds.push_back(*c);
   }
   if (cmds.empty()) {
     wxMessageBox(L"В связке нет доступных команд (их удалили?).", L"Связка");
     return;
   }
   const int pause = b->interval_sec;
-  auto msg = wxString::Format(L"Запустить связку «%s»?\n%d команд, пауза %d с.", wxString::FromUTF8(b->name),
-                              static_cast<int>(cmds.size()), pause);
-  if (!ask_confirm(this, L"Связка", msg, L"Запустить", true, BtnIcon::Play)) return;
+  const auto target = wxString::FromUTF8(s->name + " · " + s->username + "@" + s->host + ":" +
+                                         std::to_string(s->port));
+  const auto message = wxString::Format(L"Запустить связку «%s»?\nVPS: %s\nПауза между шагами: %d с.",
+                                        wxString::FromUTF8(b->name), target, pause);
+  wxString details;
+  for (std::size_t step = 0; step < cmds.size(); ++step) {
+    const auto& cmd = cmds[step];
+    const auto dir = cmd.cd_before_run ? command_run_working_dir(config_, cmd) : std::string{};
+    details += wxString::Format(L"%zu. %s\nКаталог: %s\n%s\n\n", step + 1, wxString::FromUTF8(cmd.name),
+                                 dir.empty() ? wxString(L"текущий на VPS на момент запуска") : wxString::FromUTF8(dir),
+                                 wxString::FromUTF8(cmd.command));
+  }
+  if (!ask_confirm(this, L"Связка", message, L"Запустить", false, BtnIcon::Play, details)) return;
   if (!runs_) return;
   runs_->run_bundle(*s, b->id, b->name, std::move(cmds), pause);
 }
