@@ -8,6 +8,7 @@
 #include "ui/dialogs.hpp"
 #include "ui/theme.hpp"
 
+#include <wx/app.h>
 #include <wx/dirdlg.h>
 #include <wx/msgdlg.h>
 #include <wx/radiobut.h>
@@ -15,9 +16,18 @@
 
 #include <algorithm>
 #include <sstream>
+#include <thread>
 
 namespace fatty {
 namespace {
+
+wxString source_target(const Config& config, const BackupJob& job) {
+  const auto* server = config.server_by_id(job.source_server_id);
+  if (!server) return L"Исходный VPS не найден";
+  const auto name = server->name.empty() ? server->host : server->name;
+  return wxString::FromUTF8(name + " · " + server_environment_label(server->environment));
+}
+
 
 wxStaticText* muted_label(wxWindow* parent, const wxString& text, int wrap_dip = 520) {
   auto* t = new wxStaticText(parent, wxID_ANY, text);
@@ -522,9 +532,9 @@ BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* moni
 
   auto* buttons = new wxBoxSizer(wxHORIZONTAL);
   auto* add = make_button(this, L"Добавить", BtnIcon::Plus);
-  auto* edit = make_button(this, L"Изменить", BtnIcon::Pencil);
+  auto* edit = edit_btn_ = make_button(this, L"Изменить", BtnIcon::Pencil);
   auto* dup = make_button(this, L"Дублировать", BtnIcon::Copy);
-  auto* del = make_button(this, L"Удалить", BtnIcon::Trash);
+  auto* del = delete_btn_ = make_button(this, L"Удалить", BtnIcon::Trash);
   run_btn_ = make_button(this, L"Запустить", BtnIcon::Play);
   cron_btn_ = make_button(this, L"Поставить cron", BtnIcon::Save);
   uncron_btn_ = make_button(this, L"Снять cron", BtnIcon::Trash);
@@ -542,6 +552,16 @@ BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* moni
   auto* log_header = new wxBoxSizer(wxHORIZONTAL);
   log_header->Add(new wxStaticText(this, wxID_ANY, L"Текущий запуск"), 0, wxALIGN_CENTER_VERTICAL);
   log_header->AddStretchSpacer();
+  cron_status_ = new wxStaticText(this, wxID_ANY, L"");
+  log_header->Add(cron_status_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  cron_retry_btn_ = make_button(this, L"Повторить", BtnIcon::Refresh);
+  cron_retry_btn_->Hide();
+  log_header->Add(cron_retry_btn_, 0, wxALIGN_CENTER_VERTICAL);
+  cron_retry_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    if (!cron_retry_) return;
+    const auto [id, action] = *cron_retry_;
+    change_cron(id, action);
+  });
   root->Add(log_header, 0, wxEXPAND | wxLEFT | wxRIGHT, 8);
   log_ = new wxTextCtrl(this, wxID_ANY, L"", wxDefaultPosition, FromDIP(wxSize(-1, 140)),
                         wxTE_MULTILINE | wxTE_READONLY | wxTE_RICH2);
@@ -565,6 +585,8 @@ BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* moni
     }
     rebuild_list();
   });
+  list_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) { update_action_buttons(); });
+  list_->Bind(wxEVT_LIST_ITEM_DESELECTED, [this](wxListEvent&) { update_action_buttons(); });
   list_->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent&) { edit_selected(); });
   rebuild_list();
 }
@@ -604,6 +626,9 @@ std::string BackupWindow::default_source_server_id() const {
 }
 
 void BackupWindow::rebuild_list() {
+  const auto* previous = selected_job();
+  const auto selected_id = previous ? previous->id : std::string{};
+  long selected_row = -1;
   list_->DeleteAllItems();
   row_job_ids_.clear();
   if (!config_) return;
@@ -625,8 +650,11 @@ void BackupWindow::rebuild_list() {
     list_->SetItem(row, 5, wxString::FromUTF8(when.empty() ? "—" : when));
     list_->SetItem(row, 6, j.enabled ? L"да" : L"нет");
     row_job_ids_.push_back(j.id);
+    if (j.id == selected_id) selected_row = row;
     ++row;
   }
+  if (selected_row >= 0) list_->SetItemState(selected_row, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
+  update_action_buttons();
 }
 
 BackupJob* BackupWindow::selected_job() {
@@ -663,35 +691,60 @@ void BackupWindow::duplicate_selected() {
 
 void BackupWindow::edit_selected() {
   auto* job = selected_job();
-  if (!job) return;
+  if (!job || maintenance_busy_) return;
   BackupJob copy = *job;
   if (!edit_backup_job_dialog(this, copy, *config_, settings_, persist_)) return;
+  if (job->cron_installed && (copy.source_server_id != job->source_server_id ||
+                             copy.schedule_mode != job->schedule_mode)) {
+    wxMessageBox(L"Сначала снимите установленный cron.", L"Резервные копии", wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  if (cron_retry_ && cron_retry_->first == job->id) {
+    cron_retry_.reset();
+    cron_retry_btn_->Hide();
+    Layout();
+  }
   *job = std::move(copy);
   if (persist_) persist_();
   rebuild_list();
 }
 
 void BackupWindow::delete_selected() {
-  auto* job = selected_job();
-  if (!job) return;
-  if (!ask_confirm(this, L"Удалить задание", L"Удалить «" + wxString::FromUTF8(job->name) + L"»? Файлы копий на "
-                                                           L"диске не трогаем.",
-                   L"Удалить", false, BtnIcon::Trash))
-    return;
+  const auto* job = selected_job();
+  if (!job || maintenance_busy_) return;
   const auto id = job->id;
-  config_->backup_jobs.erase(std::remove_if(config_->backup_jobs.begin(), config_->backup_jobs.end(),
-                                            [&](const BackupJob& j) { return j.id == id; }),
-                             config_->backup_jobs.end());
+  const auto name = wxString::FromUTF8(job->name);
+  if (job->cron_installed) {
+    if (ask_confirm(this, L"Удалить задание", L"Снять расписание и удалить «" + name + L"»?\nVPS: " +
+                    source_target(*config_, *job),
+                    L"Снять cron и удалить", false, BtnIcon::Trash)) {
+      change_cron(id, CronAction::Delete);
+    }
+    return;
+  }
+  if (ask_confirm(this, L"Удалить задание", L"Удалить «" + name + L"»? Созданные копии сохранятся.",
+                  L"Удалить", false, BtnIcon::Trash)) erase_job(id);
+}
+
+void BackupWindow::erase_job(const std::string& id) {
+  if (cron_retry_ && cron_retry_->first == id) {
+    cron_retry_.reset();
+    cron_retry_btn_->Hide();
+    Layout();
+  }
+  std::erase_if(config_->backup_jobs, [&id](const BackupJob& job) { return job.id == id; });
   if (persist_) persist_();
   rebuild_list();
 }
 
 void BackupWindow::run_selected() {
   auto* job = selected_job();
-  if (!job || !monitor_) return;
-  if (!ask_confirm(this, L"Запуск", L"Запустить резервное копирование «" + wxString::FromUTF8(job->name) + L"» сейчас?",
-                   L"Запустить", true, BtnIcon::Play))
-    return;
+  if (!job || !monitor_ || maintenance_busy_) return;
+  const auto* server = config_->server_by_id(job->source_server_id);
+  const bool production = server && server->environment == ServerEnvironment::Production;
+  if (!ask_confirm(this, L"Запуск",
+                   L"Запустить «" + wxString::FromUTF8(job->name) + L"»?\nVPS: " + source_target(*config_, *job),
+                   L"Запустить", !production, BtnIcon::Play)) return;
   const auto when = format_unix_local(unix_now());
   log_->AppendText(L"\n— Запуск " + wxString::FromUTF8(job->name));
   if (!when.empty()) log_->AppendText(L" · " + wxString::FromUTF8(when));
@@ -716,38 +769,105 @@ void BackupWindow::open_journal() {
 }
 
 void BackupWindow::install_cron_selected() {
-  auto* job = selected_job();
-  if (!job) return;
-  if (job->dest_kind == BackupDestKind::LocalPc) {
-    wxMessageBox(L"Для копий на этот компьютер cron недоступен.", L"Cron");
-    return;
-  }
-  if (!ask_confirm(this, L"Cron", L"Установить скрипт и запись crontab на исходном VPS?", L"Установить", false))
-    return;
-  BackupEngine engine;
-  auto result = engine.install_cron(*job, *config_, [this](const std::string& line) {
-    log_->AppendText(wxString::FromUTF8(line));
-    if (line.empty() || line.back() != '\n') log_->AppendText(L"\n");
-  });
-  if (persist_) persist_();
-  rebuild_list();
-  if (!result.ok) wxMessageBox(wxString::FromUTF8(result.error), L"Cron");
+  const auto* job = selected_job();
+  if (!job || maintenance_busy_) return;
+  const auto id = job->id;
+  if (ask_confirm(this, L"Cron", L"Установить скрипт и расписание?\nVPS: " + source_target(*config_, *job),
+                  L"Установить", false)) change_cron(id, CronAction::Install);
 }
 
 void BackupWindow::uninstall_cron_selected() {
-  auto* job = selected_job();
-  if (!job) return;
-  if (!ask_confirm(this, L"Снять cron", L"Удалить crontab-запись и скрипт этого задания с VPS?", L"Снять", false,
-                   BtnIcon::Trash))
+  const auto* job = selected_job();
+  if (!job || maintenance_busy_) return;
+  const auto id = job->id;
+  if (ask_confirm(this, L"Снять cron", L"Снять расписание и удалить скрипт задания?\nVPS: " + source_target(*config_, *job),
+                  L"Снять", false, BtnIcon::Trash)) change_cron(id, CronAction::Uninstall);
+}
+
+void BackupWindow::update_action_buttons() {
+  const auto* job = selected_job();
+  const bool ready = job && !maintenance_busy_;
+  edit_btn_->Enable(ready);
+  delete_btn_->Enable(ready);
+  run_btn_->Enable(ready);
+  cron_btn_->Enable(ready && job->dest_kind != BackupDestKind::LocalPc);
+  uncron_btn_->Enable(ready && (job->cron_installed || job->schedule_mode == BackupScheduleMode::Cron));
+}
+
+void BackupWindow::change_cron(const std::string& id, CronAction action) {
+  auto* job = config_->backup_job_by_id(id);
+  if (!job || maintenance_busy_ || !monitor_) return;
+  if (!monitor_->begin_maintenance()) {
+    wxMessageBox(L"Дождитесь завершения текущего резервного копирования и повторите.", L"Cron",
+                 wxOK | wxICON_INFORMATION, this);
     return;
-  BackupEngine engine;
-  auto result = engine.uninstall_cron(*job, *config_, [this](const std::string& line) {
-    log_->AppendText(wxString::FromUTF8(line));
-    if (line.empty() || line.back() != '\n') log_->AppendText(L"\n");
-  });
-  if (persist_) persist_();
-  rebuild_list();
-  if (!result.ok) wxMessageBox(wxString::FromUTF8(result.error), L"Cron");
+  }
+  maintenance_busy_ = true;
+  cron_retry_.reset();
+  cron_retry_btn_->Hide();
+  const auto action_text = wxString(action == CronAction::Install ? L"Установка cron…" : L"Снятие cron…");
+  cron_status_->SetLabel(action_text);
+  append_log(std::string(action_text.utf8_string()) + " " + job->name);
+  Layout();
+  update_action_buttons();
+
+  auto alive = alive_;
+  try {
+    Config snapshot;
+    snapshot.servers = config_->servers;
+    std::thread([this, id, action, alive, snapshot = std::move(snapshot), copy = *job]() mutable {
+      BackupRunResult result;
+      std::string log;
+      const auto capture = [&log](const std::string& line) {
+        log += line;
+        if (line.empty() || line.back() != '\n') log += '\n';
+      };
+      try {
+        BackupEngine engine;
+        result = action == CronAction::Install ? engine.install_cron(copy, snapshot, capture)
+                                              : engine.uninstall_cron(copy, snapshot, capture);
+      } catch (const std::exception& exc) {
+        result.error = exc.what();
+      }
+      if (!alive->load()) return;
+      wxTheApp->CallAfter([this, alive, id, action, copy = std::move(copy), result = std::move(result),
+                          log = std::move(log)] {
+        if (!alive->load()) return;
+        maintenance_busy_ = false;
+        monitor_->end_maintenance();
+        if (!log.empty()) append_log(log);
+        if (!result.ok) {
+          cron_status_->SetLabel(L"Ошибка cron");
+          cron_retry_ = std::make_pair(id, action);
+          cron_retry_btn_->Show();
+          append_log(result.error);
+          Layout();
+          update_action_buttons();
+          return;
+        }
+        cron_status_->SetLabel(action == CronAction::Install ? L"Cron установлен" : L"Cron снят");
+        if (action == CronAction::Delete) {
+          erase_job(id);
+        } else if (auto* saved = config_->backup_job_by_id(id)) {
+          saved->cron_installed = copy.cron_installed;
+          saved->schedule_mode = copy.schedule_mode;
+          if (persist_) persist_();
+          rebuild_list();
+        }
+        Layout();
+        update_action_buttons();
+      });
+    }).detach();
+  } catch (const std::exception& exc) {
+    maintenance_busy_ = false;
+    monitor_->end_maintenance();
+    cron_status_->SetLabel(L"Не удалось запустить операцию");
+    cron_retry_ = std::make_pair(id, action);
+    cron_retry_btn_->Show();
+    append_log(exc.what());
+    Layout();
+    update_action_buttons();
+  }
 }
 
 }  // namespace fatty

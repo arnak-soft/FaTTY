@@ -209,6 +209,7 @@ json build_export_payload(const Config& config, bool include_secrets, bool inclu
         {"notes", server.notes},
         {"created_at", server.created_at},
         {"provider", server.provider},
+        {"environment", server_environment_key(server.environment)},
         {"archived", server.archived},
         {"general_working_dir", server.general_working_dir},
     };
@@ -424,6 +425,7 @@ ImportResult import_into_config(Config& config, const json& data, const std::str
       s.notes = raw.value("notes", "");
       s.created_at = trim(raw.value("created_at", ""));
       s.provider = trim(raw.value("provider", ""));
+      s.environment = server_environment_from_key(raw.value("environment", ""));
       s.archived = raw.value("archived", false);
       s.general_working_dir = trim(raw.value("general_working_dir", ""));
       imported_servers.push_back(std::move(s));

@@ -165,6 +165,12 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   advance_command_->SetValue(st.advance_command_after_run);
   show_folder_col_ = new ThemedCheckBox(general, wxID_ANY, L"Показывать столбец «Каталог» в списке команд");
   show_folder_col_->SetValue(st.show_command_folder_column);
+  extended_columns_ = new ThemedCheckBox(general, wxID_ANY, L"Подробные колонки в списке команд");
+  extended_columns_->SetValue(st.extended_command_columns);
+  show_folder_col_->Enable(st.extended_command_columns);
+  extended_columns_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
+    show_folder_col_->Enable(extended_columns_->GetValue());
+  });
   notify_unfocused_ =
       new ThemedCheckBox(general, wxID_ANY, L"Тихое уведомление, если команда закончилась вне FaTTY");
   notify_unfocused_->SetValue(st.notify_when_unfocused);
@@ -240,6 +246,7 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   add_check(automation_to_shell_);
   add_check(shell_follow_cwd_);
   add_section(L"Окно");
+  add_check(extended_columns_);
   add_check(show_folder_col_);
   add_check(notify_unfocused_);
   add_row(theme_row);
@@ -619,6 +626,7 @@ void SettingsDialog::on_save(wxCommandEvent&) {
   config_.settings.shell_follow_command_cwd = shell_follow_cwd_->GetValue();
   config_.settings.advance_command_after_run = advance_command_->GetValue();
   config_.settings.show_command_folder_column = show_folder_col_->GetValue();
+  config_.settings.extended_command_columns = extended_columns_->GetValue();
   config_.settings.notify_when_unfocused = notify_unfocused_->GetValue();
   config_.settings.backup_enabled = backup_->GetValue();
   const std::string old_theme = config_.settings.theme;

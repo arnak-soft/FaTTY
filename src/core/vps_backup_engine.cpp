@@ -44,6 +44,20 @@ std::int64_t parse_int64(const std::string& s) {
   }
 }
 
+std::string update_crontab(const std::string& tag, const std::string& entry = {}) {
+  std::ostringstream cmd;
+  cmd << "set -e; export LC_ALL=C; tmp=$(mktemp -d); trap 'rm -f -- \"$tmp/current\" \"$tmp/error\" \"$tmp/next\"; rmdir -- \"$tmp\"' EXIT; "
+      << "if ! crontab -l > \"$tmp/current\" 2> \"$tmp/error\"; then "
+      << "if ! grep -q '^no crontab for ' \"$tmp/error\"; then cat \"$tmp/error\" >&2; exit 1; fi; "
+      << ": > \"$tmp/current\"; fi; "
+      << "awk -v tag=" << shlex_quote("# " + tag)
+      << R"awk( '{ line = $0; sub(/[[:space:]]+$/, "", line); )awk"
+      << "if (substr(line, length(line) - length(tag) + 1) != tag) print }' \"$tmp/current\" > \"$tmp/next\"; ";
+  if (!entry.empty()) cmd << "printf '%s\\n' " << shlex_quote(entry) << " >> \"$tmp/next\"; ";
+  cmd << "if ! cmp -s \"$tmp/current\" \"$tmp/next\"; then crontab \"$tmp/next\"; fi; ";
+  return cmd.str();
+}
+
 }  // namespace
 
 std::string BackupEngine::run_ssh(const Server& server, const std::string& command, int timeout_sec,
@@ -413,38 +427,34 @@ BackupRunResult BackupEngine::install_cron(BackupJob& job, const Config& config,
     job.schedule_mode = BackupScheduleMode::Cron;
     const auto script = build_cron_script(job, *source);
     const auto tag = "fatty-backup-" + backup_job_short_id(job.id);
-    auto tmp = local_temp_dir() / (backup_job_short_id(job.id) + ".sh");
-    {
-      std::ofstream f(tmp, std::ios::binary);
-      f << script;
-    }
+    const auto path = local_temp_dir() / (new_uuid() + ".sh");
     const auto cron_dir_abs = trim(last_non_empty_line(
         run_ssh(*source, "mkdir -p -- \"$HOME/" + std::string(kBackupCronDirRel) + "\" && cd \"$HOME/" +
                              std::string(kBackupCronDirRel) + "\" && pwd",
                 60, on_log)));
     if (cron_dir_abs.empty() || cron_dir_abs.front() != '/') throw SSHError("Не удалось создать каталог cron-скриптов");
     const auto remote_script = posix_join(cron_dir_abs, backup_job_short_id(job.id) + ".sh");
-    {
+    try {
+      atomic_write_text(path, script);
       SFTPSession sftp;
       sftp.connect(*source, cron_dir_abs);
-      sftp.upload(tmp, backup_job_short_id(job.id) + ".sh", {});
-      sftp.close();
+      sftp.upload(path, backup_job_short_id(job.id) + ".sh", {});
+    } catch (...) {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+      throw;
     }
     std::error_code ec;
-    std::filesystem::remove(tmp, ec);
+    std::filesystem::remove(path, ec);
     std::ostringstream entry;
     entry << cron_entry_line(job);
     // Подменяем относительный ~/ путь на абсолютный в crontab.
     auto entry_line = entry.str();
     const auto soft = cron_script_remote_path(job);
     auto pos = entry_line.find(soft);
-    if (pos != std::string::npos) entry_line.replace(pos, soft.size(), remote_script);
-    std::ostringstream cmd;
-    cmd << "chmod 700 -- " << shlex_quote(remote_script) << "; ";
-    cmd << "tmp=$(mktemp); crontab -l 2>/dev/null | grep -v " << shlex_quote(tag) << " > \"$tmp\" || true; ";
-    cmd << "echo " << shlex_quote(entry_line) << " >> \"$tmp\"; ";
-    cmd << "crontab \"$tmp\"; rm -f \"$tmp\"";
-    run_ssh(*source, cmd.str(), 60, on_log);
+    if (pos != std::string::npos) entry_line.replace(pos, soft.size(), shlex_quote(remote_script));
+    run_ssh(*source, "set -e; chmod 700 -- " + shlex_quote(remote_script) + "; " +
+                    update_crontab(tag, entry_line), 60, on_log);
     job.cron_installed = true;
     job.schedule_mode = BackupScheduleMode::Cron;
     result.ok = true;
@@ -468,12 +478,9 @@ BackupRunResult BackupEngine::uninstall_cron(BackupJob& job, const Config& confi
   }
   try {
     const auto tag = "fatty-backup-" + backup_job_short_id(job.id);
-    const auto remote_script = cron_script_remote_path(job);
-    std::ostringstream cmd;
-    cmd << "tmp=$(mktemp); crontab -l 2>/dev/null | grep -v " << shlex_quote(tag)
-        << " > \"$tmp\" || true; crontab \"$tmp\" 2>/dev/null || true; rm -f \"$tmp\" "
-        << shlex_quote(remote_script);
-    run_ssh(*source, cmd.str(), 60, on_log);
+    const auto filename = backup_job_short_id(job.id) + ".sh";
+    const auto script = std::string("\"$HOME\"/") + shlex_quote(std::string(kBackupCronDirRel) + "/" + filename);
+    run_ssh(*source, update_crontab(tag) + "rm -f -- " + script, 60, on_log);
     job.cron_installed = false;
     job.schedule_mode = BackupScheduleMode::Client;
     result.ok = true;

@@ -13,6 +13,8 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,7 @@ class BackupWindow : public wxPanel {
                std::function<void()> persist = {}, std::string preferred_server_id = {});
   ~BackupWindow() override;
   void reload();
+  bool maintenance_busy() const { return maintenance_busy_; }
   void append_log(const std::string& line);
   void set_preferred_server(const std::string& server_id);
   const std::string& preferred_server() const { return preferred_server_id_; }
@@ -42,6 +45,10 @@ class BackupWindow : public wxPanel {
   void install_cron_selected();
   void uninstall_cron_selected();
   void open_journal();
+  enum class CronAction { Install, Uninstall, Delete };
+  void change_cron(const std::string& id, CronAction action);
+  void erase_job(const std::string& id);
+  void update_action_buttons();
   BackupJob* selected_job();
   std::string default_source_server_id() const;
 
@@ -58,6 +65,12 @@ class BackupWindow : public wxPanel {
   wxStaticText* hint_{};
   ThemedCheckBox* show_all_cb_{};
   RoundButton* run_btn_{};
+  RoundButton* edit_btn_{};
+  RoundButton* delete_btn_{};
+  wxStaticText* cron_status_{};
+  RoundButton* cron_retry_btn_{};
+  std::optional<std::pair<std::string, CronAction>> cron_retry_;
+  bool maintenance_busy_ = false;
   RoundButton* cron_btn_{};
   RoundButton* uncron_btn_{};
   BackupJournalWindow* journal_window_ = nullptr;

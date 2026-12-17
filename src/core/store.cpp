@@ -148,6 +148,24 @@ bool hosting_list_contains(const std::vector<std::string>& list, std::string_vie
 
 }  // namespace
 
+ServerEnvironment server_environment_from_key(std::string_view key) {
+  if (key == "production") return ServerEnvironment::Production;
+  if (key == "test") return ServerEnvironment::Test;
+  return ServerEnvironment::Unspecified;
+}
+
+const char* server_environment_key(ServerEnvironment environment) {
+  if (environment == ServerEnvironment::Production) return "production";
+  if (environment == ServerEnvironment::Test) return "test";
+  return "";
+}
+
+const char* server_environment_label(ServerEnvironment environment) {
+  if (environment == ServerEnvironment::Production) return "Продакшен";
+  if (environment == ServerEnvironment::Test) return "Тест";
+  return "Не указано";
+}
+
 const std::vector<std::string>& builtin_hosting_providers() {
   static const std::vector<std::string> kBuiltins = {
       "Timeweb Cloud", "Selectel", "REG.RU",     "Beget",       "FirstVDS",   "AdminVPS",
@@ -745,6 +763,7 @@ Config load_config_from(const std::filesystem::path& path) {
     s.notes = raw.value("notes", "");
     s.created_at = trim(raw.value("created_at", ""));
     s.provider = trim(raw.value("provider", ""));
+    s.environment = server_environment_from_key(raw.value("environment", ""));
     s.archived = raw.value("archived", false);
     s.general_working_dir = trim(raw.value("general_working_dir", ""));
     s.app_dir = trim(raw.value("app_dir", ""));
@@ -984,6 +1003,8 @@ Config load_config_from(const std::filesystem::path& path) {
   }
   st.terminal_font_pt = json_int(settings_raw, "terminal_font_pt", 12, 8, 24);
   st.show_command_folder_column = settings_raw.value("show_command_folder_column", true);
+  st.extended_command_columns = settings_raw.value("extended_command_columns", false);
+  st.console_collapsed = settings_raw.value("console_collapsed", false);
   st.result_fade_sec = clamp_int(settings_raw.value("result_fade_sec", 180), 10, 24 * 3600);
   st.result_fade_pct = clamp_int(settings_raw.value("result_fade_pct", 55), 0, 100);
   st.notify_when_unfocused = settings_raw.value("notify_when_unfocused", true);
@@ -1128,6 +1149,7 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"notes", s.notes},
         {"created_at", s.created_at},
         {"provider", s.provider},
+        {"environment", server_environment_key(s.environment)},
         {"archived", s.archived},
         {"general_working_dir", s.general_working_dir},
         {"app_dir", s.app_dir},
@@ -1284,6 +1306,8 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
       {"theme", config.settings.theme},
       {"terminal_font_pt", config.settings.terminal_font_pt},
       {"show_command_folder_column", config.settings.show_command_folder_column},
+      {"extended_command_columns", config.settings.extended_command_columns},
+      {"console_collapsed", config.settings.console_collapsed},
       {"result_fade_sec", config.settings.result_fade_sec},
       {"result_fade_pct", config.settings.result_fade_pct},
       {"notify_when_unfocused", config.settings.notify_when_unfocused},

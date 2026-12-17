@@ -78,6 +78,34 @@ def _write_splash(icon: Image.Image) -> Path:
     return path
 
 
+def _small_icon(size: int) -> Image.Image:
+    canvas = Image.new("RGBA", (size, size))
+    draw = ImageDraw.Draw(canvas)
+    if size == 16:
+        draw.rounded_rectangle((0, 0, 15, 15), radius=3, fill="#38B9EC")
+        draw.rounded_rectangle((2, 3, 13, 12), radius=2, fill="#123548")
+        draw.line(((4, 5), (7, 7), (4, 9)), fill="#F2FCFF", width=1)
+        draw.line(((8, 9), (11, 9)), fill="#F2FCFF", width=1)
+    else:
+        draw.rounded_rectangle((0, 0, 23, 23), radius=5, fill="#38B9EC")
+        draw.rounded_rectangle((3, 4, 20, 19), radius=3, fill="#123548")
+        draw.line(((6, 8), (10, 11), (6, 14)), fill="#F2FCFF", width=2)
+        draw.line(((12, 14), (17, 14)), fill="#F2FCFF", width=2)
+    return canvas
+
+
+def _write_ico(master: Image.Image) -> Path:
+    ordered = [
+        _small_icon(size) if size in (16, 24) else _resize(master, size)
+        for size in reversed(ICO_SIZES)
+    ]
+    path = OUT_DIR / "app.ico"
+    ordered[0].save(
+        path, format="ICO", sizes=[(size, size) for size in ICO_SIZES], append_images=ordered[1:]
+    )
+    return path
+
+
 def main() -> None:
     if not SOURCE.is_file():
         raise SystemExit(f"Missing master icon: {SOURCE}")
@@ -88,10 +116,7 @@ def main() -> None:
     png_path = OUT_DIR / "app.png"
     _resize(master, PNG_SIZE).save(png_path, format="PNG")
 
-    images = [_resize(master, size) for size in ICO_SIZES]
-    ico_path = OUT_DIR / "app.ico"
-    ordered = list(reversed(images))
-    ordered[0].save(ico_path, format="ICO", append_images=ordered[1:])
+    ico_path = _write_ico(master)
     splash_path = _write_splash(master)
 
     print(f"Wrote {png_path}")

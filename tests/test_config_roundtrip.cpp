@@ -1,4 +1,5 @@
 #include "tests/test.hpp"
+#include "core/config_io.hpp"
 #include "core/store.hpp"
 #include "core/util.hpp"
 #include "core/vault.hpp"
@@ -22,6 +23,7 @@ void test_config_roundtrip() {
   s.host = "10.0.0.2";
   s.username = "root";
   s.remote_shell = "sh";
+  s.environment = ServerEnvironment::Production;
   cfg.servers.push_back(s);
 
   auto grp = CommandGroup::make_new(s.id, "deploy");
@@ -48,6 +50,8 @@ void test_config_roundtrip() {
   tool.args = "{sftp_url}";
   cfg.settings.extra_programs.push_back(tool);
   cfg.settings.last_group_by_server[s.id] = grp.id;
+  cfg.settings.extended_command_columns = true;
+  cfg.settings.console_collapsed = true;
   cfg.settings.health_auto = true;
   cfg.settings.health_interval_sec = 3600;
   cfg.settings.health_timeout_sec = 25;
@@ -78,6 +82,15 @@ void test_config_roundtrip() {
   Config loaded = load_config_from(path);
   expect(loaded.servers.size() == 1, "roundtrip server count");
   expect(loaded.servers[0].remote_shell == "sh", "roundtrip server shell");
+  expect(loaded.servers[0].environment == ServerEnvironment::Production, "roundtrip production environment");
+  expect(loaded.settings.extended_command_columns, "roundtrip extended command columns");
+  expect(loaded.settings.console_collapsed, "roundtrip console collapsed");
+  const auto export_path = dir / "export.json";
+  write_export(export_path, cfg, false, false);
+  Config imported;
+  import_into_config(imported, read_export(export_path), "merge", false);
+  expect(imported.servers.size() == 1 && imported.servers[0].environment == ServerEnvironment::Production,
+         "export and import preserve production environment");
   expect(loaded.servers[0].archived, "roundtrip server archived");
   expect(loaded.servers[0].general_working_dir == "/home/shared", "roundtrip general_working_dir");
   expect(loaded.servers[0].app_dir == "/var/www/site", "roundtrip app_dir");
@@ -121,6 +134,9 @@ void test_config_roundtrip() {
   std::filesystem::path legacy_path = dir / "legacy.json";
   atomic_write_text(legacy_path, legacy.dump(2));
   Config migrated = load_config_from(legacy_path);
+  expect(migrated.servers[0].environment == ServerEnvironment::Unspecified, "legacy server environment default");
+  expect(!migrated.settings.extended_command_columns && !migrated.settings.console_collapsed,
+         "legacy layout defaults to compact columns and open console");
   expect(migrated.groups.size() == 1, "legacy folders -> groups");
   expect(migrated.commands[0].group_id == "g1", "legacy folder_id -> group_id");
   expect(migrated.settings.last_group_by_server["s1"] == "g1", "legacy last_folder_by_server");

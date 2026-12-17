@@ -13,6 +13,12 @@
 
 namespace fatty {
 
+enum class ServerEnvironment { Unspecified, Test, Production };
+
+ServerEnvironment server_environment_from_key(std::string_view key);
+const char* server_environment_key(ServerEnvironment environment);
+const char* server_environment_label(ServerEnvironment environment);
+
 struct Server {
   std::string id;
   std::string name;
@@ -38,6 +44,7 @@ struct Server {
   std::string created_at;
   /// Хостинг-провайдер (свободный текст из списка или свой).
   std::string provider;
+  ServerEnvironment environment = ServerEnvironment::Unspecified;
   /// Скрыт из основного списка; команды и настройки сохраняются.
   bool archived = false;
   /// Каталог по умолчанию для вкладки «Общее» (команды без группы).
@@ -224,6 +231,8 @@ struct AppSettings {
   std::string theme = "dark";
   int terminal_font_pt = 12;
   bool show_command_folder_column = true;
+  bool extended_command_columns = false;
+  bool console_collapsed = false;
   /// За сколько секунд цвет итога (OK/ошибка) тускнеет от яркого к блеклому.
   int result_fade_sec = 180;
   /// Насколько тусклые старые итоги: 0 — как свежие, 100 — почти как приглушённый текст.

@@ -33,6 +33,8 @@ class BackupMonitor : public wxEvtHandler {
   void start();
   void stop();
   void wake();
+  bool begin_maintenance();
+  void end_maintenance();
   void run_now(const std::string& job_id);
   bool worker_busy() const { return running_->load(); }
   std::string running_job_id() const;
@@ -48,6 +50,7 @@ class BackupMonitor : public wxEvtHandler {
   mutable std::mutex mutex_;
   std::string running_job_id_;
   std::string force_job_id_;
+  bool maintenance_ = false;
 };
 
 }  // namespace fatty

@@ -67,6 +67,11 @@ class AppFrame : public wxFrame {
   ShellSession* active_shell();
   bool persist();
   void update_queue_button();
+  void open_queue();
+  void update_command_details();
+  void set_console_collapsed(bool collapsed);
+  void update_console_button();
+  bool backup_maintenance_busy() const;
   void maybe_run_backup();
   void apply_ui_theme();
   void refresh_servers(const std::string& keep_id = {}, bool filter_changed = false);
@@ -197,6 +202,10 @@ class AppFrame : public wxFrame {
   StripedListCtrl* bundles_{};
   std::vector<std::string> group_tab_ids_;
   RoundedNotebook* bottom_nb_{};
+  wxPanel* bottom_panel_{};
+  RoundButton* console_btn_{};
+  bool console_unread_ = false;
+  std::function<void()> refresh_queue_view_;
   wxTextCtrl* output_{};
   wxPanel* shell_stack_{};
   wxBoxSizer* shell_stack_sz_{};
@@ -244,6 +253,9 @@ class AppFrame : public wxFrame {
   RoundButton* config_retry_btn_{};
   RoundButton* queue_btn_{};
   RoundButton* quick_run_btn_{};
+  RoundButton* add_command_btn_{};
+  RoundButton* presets_btn_{};
+  wxTextCtrl* command_details_{};
   RoundButton* bundle_run_btn_{};
   wxTimer title_quirk_timer_;
   std::string title_before_quirk_;

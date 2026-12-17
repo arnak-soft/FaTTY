@@ -7,6 +7,7 @@
 #include <wx/app.h>
 
 #include <chrono>
+#include <optional>
 #include <thread>
 
 namespace fatty {
@@ -27,6 +28,14 @@ void BackupMonitor::stop() { timer_.Stop(); }
 
 void BackupMonitor::wake() { tick(); }
 
+bool BackupMonitor::begin_maintenance() {
+  if (maintenance_ || worker_busy()) return false;
+  maintenance_ = true;
+  return true;
+}
+
+void BackupMonitor::end_maintenance() { maintenance_ = false; }
+
 void BackupMonitor::run_now(const std::string& job_id) {
   {
     std::lock_guard lock(mutex_);
@@ -43,7 +52,7 @@ std::string BackupMonitor::running_job_id() const {
 void BackupMonitor::on_timer(wxTimerEvent&) { tick(); }
 
 void BackupMonitor::tick() {
-  if (running_->load()) return;
+  if (maintenance_ || running_->load()) return;
   std::string force;
   {
     std::lock_guard lock(mutex_);
@@ -67,7 +76,13 @@ void BackupMonitor::tick() {
 }
 
 void BackupMonitor::start_job(const std::string& job_id, bool manual) {
-  if (running_->exchange(true)) return;
+  if (running_->load() || !deps_.config) return;
+  const auto& live = deps_.config();
+  Config snapshot;
+  snapshot.servers = live.servers;
+  std::optional<BackupJob> job;
+  if (const auto* saved = live.backup_job_by_id(job_id)) job = *saved;
+  running_->store(true);
   {
     std::lock_guard lock(mutex_);
     running_job_id_ = job_id;
@@ -75,7 +90,8 @@ void BackupMonitor::start_job(const std::string& job_id, bool manual) {
   auto alive = deps_.alive;
   auto running = running_;
   auto journal = deps_.journal;
-  std::thread([this, job_id, manual, alive, running, journal] {
+  std::thread([this, job_id, manual, alive, running, journal, cfg = std::move(snapshot),
+               job = std::move(job), on_log = deps_.on_log]() mutable {
     BackupRunResult result;
     std::string err;
     std::string log_buf;
@@ -90,8 +106,6 @@ void BackupMonitor::start_job(const std::string& job_id, bool manual) {
         running->store(false);
         return;
       }
-      Config& cfg = deps_.config();
-      auto* job = cfg.backup_job_by_id(job_id);
       if (!job) {
         result.status = "error";
         result.error = "Задание не найдено";
@@ -117,13 +131,13 @@ void BackupMonitor::start_job(const std::string& job_id, bool manual) {
         BackupEngine engine;
         result = engine.run(
             *job, cfg,
-            [this, job_id, alive, &log_buf](const std::string& line) {
+            [job_id, alive, on_log, &log_buf](const std::string& line) {
               if (!alive || !*alive) return;
               log_buf += line;
               if (line.empty() || line.back() != '\n') log_buf.push_back('\n');
-              if (deps_.on_log) {
-                wxTheApp->CallAfter([this, job_id, line] {
-                  if (deps_.on_log) deps_.on_log(job_id, line);
+              if (on_log) {
+                wxTheApp->CallAfter([alive, on_log, job_id, line] {
+                  if (alive->load()) on_log(job_id, line);
                 });
               }
             });
@@ -143,26 +157,27 @@ void BackupMonitor::start_job(const std::string& job_id, bool manual) {
     entry.archive_bytes = result.archive_bytes;
     entry.log = std::move(log_buf);
 
-    wxTheApp->CallAfter([this, running, alive, result, job_id, journal, entry = std::move(entry)]() mutable {
-      if (alive && *alive) {
-        if (auto* job = deps_.config().backup_job_by_id(job_id)) {
-          if (result.status == "error" && !result.error.empty()) {
-            job->last_status = result.status;
-            job->last_error = result.error;
-            job->last_run_unix = unix_now();
-          }
+    if (!alive || !alive->load()) return;
+    wxTheApp->CallAfter([this, running, alive, result, job_id, journal, job = std::move(job),
+                        entry = std::move(entry)]() mutable {
+      if (!alive->load()) return;
+      if (auto* saved = deps_.config().backup_job_by_id(job_id); saved && entry.status != "skipped") {
+        saved->last_status = entry.status;
+        saved->last_error = result.error;
+        saved->last_run_unix = unix_now();
+        if (result.ok && job) {
+          saved->last_archive_name = job->last_archive_name;
+          saved->last_archive_bytes = job->last_archive_bytes;
         }
-        if (journal && entry.status != "skipped") {
-          journal->append(std::move(entry));
-        }
-        if (deps_.persist) deps_.persist();
-        if (deps_.on_change) deps_.on_change();
       }
+      if (journal && entry.status != "skipped") journal->append(std::move(entry));
       {
         std::lock_guard lock(mutex_);
         running_job_id_.clear();
       }
       running->store(false);
+      if (deps_.persist) deps_.persist();
+      if (deps_.on_change) deps_.on_change();
     });
   }).detach();
 }

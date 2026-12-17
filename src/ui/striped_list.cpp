@@ -830,7 +830,14 @@ void StripedListCtrl::toggle_select(long row) {
   item.selected = !item.selected;
   anchor_ = row;
   refresh_body();
-  if (item.selected) emit_selected(row);
+  if (item.selected) {
+    emit_selected(row);
+  } else {
+    wxListEvent event(wxEVT_LIST_ITEM_DESELECTED, GetId());
+    event.SetEventObject(this);
+    event.SetIndex(row);
+    ProcessWindowEvent(event);
+  }
 }
 
 void StripedListCtrl::select_range(long from, long to) {

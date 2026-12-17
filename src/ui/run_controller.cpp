@@ -35,7 +35,14 @@ void RunController::clear_run_queue() {
   if (host_.queue_changed) host_.queue_changed();
 }
 
+void RunController::remove_queued_job(std::uint64_t id) {
+  std::erase_if(run_queue_, [id](const QueuedJob& job) { return job.id == id; });
+  if (run_queue_.empty()) queue_paused_ = false;
+  if (host_.queue_changed) host_.queue_changed();
+}
+
 void RunController::enqueue_job(QueuedJob job, const std::string& label) {
+  job.id = next_job_id_++;
   run_queue_.push_back(std::move(job));
   const wxColour meta = Theme::meta();
   if (host_.append_output) {

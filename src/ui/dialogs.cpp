@@ -254,7 +254,7 @@ bool pick_server_ui_colour(wxWindow* parent, std::string& dark, std::string& lig
 
 ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxString& title, bool is_new,
                            std::vector<std::string> provider_choices)
-    : PositionedDialog(parent, title, wxSize(560, 820)),
+    : PositionedDialog(parent, title, wxSize(560, 420)),
       server_(server),
       is_new_(is_new),
       provider_choices_(std::move(provider_choices)) {
@@ -262,7 +262,7 @@ ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxStrin
   ui_colour_dark_ = server.ui_colour_dark;
   ui_colour_light_ = server.ui_colour_light;
   auto* body = new wxPanel(this);
-  auto* grid = new wxFlexGridSizer(16, 2, 8, 8);
+  auto* grid = new wxFlexGridSizer(0, 2, 8, 8);
   grid->AddGrowableCol(1);
   name_ = labeled_entry(body, grid, L"Имя", wxString::FromUTF8(server.name));
   host_ = labeled_entry(body, grid, L"Хост / IP", wxString::FromUTF8(server.host));
@@ -302,62 +302,74 @@ ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxStrin
   keyrow->Add(key_, 1, wxEXPAND);
   keyrow->Add(browse, 0, wxLEFT, 8);
   grid->Add(keyrow, 1, wxEXPAND);
-  grid->Add(new wxStaticText(body, wxID_ANY, L"Shell по умолчанию"), 0, wxALIGN_CENTER_VERTICAL);
-  shell_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxArrayString{L"bash", L"sh"});
-  shell_->SetSelection(normalize_remote_shell(server.remote_shell) == "sh" ? 1 : 0);
-  grid->Add(shell_, 0, wxEXPAND);
-  grid->Add(new wxStaticText(body, wxID_ANY, L""), 0);
-  health_ = new ThemedCheckBox(body, wxID_ANY, L"Учитывать в окне «Состояние VPS»");
-  health_->SetValue(server.health_enabled);
-  grid->Add(health_, 1, wxEXPAND);
+  grid->Add(new wxStaticText(body, wxID_ANY, L"Окружение"), 0, wxALIGN_CENTER_VERTICAL);
+  environment_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
+      wxArrayString{L"Не указано", L"Тест", L"Продакшен"});
+  environment_->SetSelection(static_cast<int>(server.environment));
+  grid->Add(environment_, 0, wxEXPAND);
 
-  grid->Add(new wxStaticText(body, wxID_ANY, L"Провайдер"), 0, wxALIGN_CENTER_VERTICAL);
+  auto* extra_body = new wxScrolledWindow(body, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(-1, 260)),
+                                         wxVSCROLL | wxBORDER_NONE);
+  extra_body->SetScrollRate(0, FromDIP(12));
+  extra_body->SetMinSize(FromDIP(wxSize(-1, 260)));
+  auto* extra_grid = new wxFlexGridSizer(0, 2, 8, 8);
+  extra_grid->AddGrowableCol(1);
+  extra_grid->Add(new wxStaticText(extra_body, wxID_ANY, L"Shell по умолчанию"), 0, wxALIGN_CENTER_VERTICAL);
+  shell_ = new ThemedChoice(extra_body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxArrayString{L"bash", L"sh"});
+  shell_->SetSelection(normalize_remote_shell(server.remote_shell) == "sh" ? 1 : 0);
+  extra_grid->Add(shell_, 0, wxEXPAND);
+  extra_grid->Add(new wxStaticText(extra_body, wxID_ANY, L""), 0);
+  health_ = new ThemedCheckBox(extra_body, wxID_ANY, L"Учитывать в окне «Состояние VPS»");
+  health_->SetValue(server.health_enabled);
+  extra_grid->Add(health_, 1, wxEXPAND);
+
+  extra_grid->Add(new wxStaticText(extra_body, wxID_ANY, L"Провайдер"), 0, wxALIGN_CENTER_VERTICAL);
   auto* provider_row = new wxBoxSizer(wxHORIZONTAL);
-  provider_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(server.provider));
+  provider_ = new wxTextCtrl(extra_body, wxID_ANY, wxString::FromUTF8(server.provider));
   style_text(provider_);
   provider_->SetHint(L"Например, Hetzner");
-  auto* provider_list = make_button(body, L"Список…", BtnIcon::List);
+  auto* provider_list = make_button(extra_body, L"Список…", BtnIcon::List);
   provider_row->Add(provider_, 1, wxEXPAND | wxRIGHT, 8);
   provider_row->Add(provider_list, 0);
-  grid->Add(provider_row, 1, wxEXPAND);
+  extra_grid->Add(provider_row, 1, wxEXPAND);
   provider_list->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { pick_provider_from_list(); });
 
   {
-    grid->Add(new wxStaticText(body, wxID_ANY, L"Создана"), 0, wxALIGN_CENTER_VERTICAL);
+    extra_grid->Add(new wxStaticText(extra_body, wxID_ANY, L"Создана"), 0, wxALIGN_CENTER_VERTICAL);
     wxDateTime initial = parse_created_at_date(server.created_at);
     if (!initial.IsValid()) {
       // Новая запись — сегодня; старые без даты оставляем пустыми (можно выбрать в календаре).
       if (is_new) initial = parse_created_at_date(today_date_string());
     }
     created_at_ =
-        new wxDatePickerCtrl(body, wxID_ANY, initial.IsValid() ? initial : wxDefaultDateTime,
+        new wxDatePickerCtrl(extra_body, wxID_ANY, initial.IsValid() ? initial : wxDefaultDateTime,
                              wxDefaultPosition, wxDefaultSize,
                              wxDP_DROPDOWN | wxDP_SHOWCENTURY | wxDP_ALLOWNONE);
     if (!initial.IsValid()) created_at_->SetValue(wxDefaultDateTime);
     created_at_->SetToolTip(L"Дата создания записи о VPS");
-    grid->Add(created_at_, 0, wxEXPAND);
+    extra_grid->Add(created_at_, 0, wxEXPAND);
   }
 
-  grid->Add(new wxStaticText(body, wxID_ANY, L"Заметка"), 0, wxALIGN_TOP);
-  notes_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(server.notes), wxDefaultPosition,
+  extra_grid->Add(new wxStaticText(extra_body, wxID_ANY, L"Заметка"), 0, wxALIGN_TOP);
+  notes_ = new wxTextCtrl(extra_body, wxID_ANY, wxString::FromUTF8(server.notes), wxDefaultPosition,
                           FromDIP(wxSize(-1, 72)), wxTE_MULTILINE);
   style_text(notes_);
   notes_->SetHint(L"Для себя: зачем этот VPS, проект, доступы…");
-  grid->Add(notes_, 1, wxEXPAND);
+  extra_grid->Add(notes_, 1, wxEXPAND);
 
-  grid->Add(new wxStaticText(body, wxID_ANY, L"Цвет"), 0, wxALIGN_CENTER_VERTICAL);
+  extra_grid->Add(new wxStaticText(extra_body, wxID_ANY, L"Цвет"), 0, wxALIGN_CENTER_VERTICAL);
   auto* colour_row = new wxBoxSizer(wxHORIZONTAL);
-  colour_swatch_dark_ = make_colour_swatch(body, 28, 22);
-  colour_swatch_light_ = make_colour_swatch(body, 28, 22);
+  colour_swatch_dark_ = make_colour_swatch(extra_body, 28, 22);
+  colour_swatch_light_ = make_colour_swatch(extra_body, 28, 22);
   colour_swatch_dark_->SetToolTip(L"Тёмная тема");
   colour_swatch_light_->SetToolTip(L"Светлая тема");
-  auto* pick_colour = make_button(body, L"Палитра…", BtnIcon::None);
-  auto* clear_colour = make_button(body, L"Сбросить", BtnIcon::Cancel);
+  auto* pick_colour = make_button(extra_body, L"Палитра…", BtnIcon::None);
+  auto* clear_colour = make_button(extra_body, L"Сбросить", BtnIcon::Cancel);
   colour_row->Add(colour_swatch_dark_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
   colour_row->Add(colour_swatch_light_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
   colour_row->Add(pick_colour, 0, wxRIGHT, 8);
   colour_row->Add(clear_colour, 0);
-  grid->Add(colour_row, 1, wxEXPAND);
+  extra_grid->Add(colour_row, 1, wxEXPAND);
   pick_colour->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { open_colour_picker(); });
   clear_colour->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     ui_colour_dark_.clear();
@@ -366,7 +378,7 @@ ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxStrin
   });
   refresh_colour_swatches();
 
-  grid->Add(new wxStaticText(body, wxID_ANY, L"Шрифт списков"), 0, wxALIGN_CENTER_VERTICAL);
+  extra_grid->Add(new wxStaticText(extra_body, wxID_ANY, L"Шрифт списков"), 0, wxALIGN_CENTER_VERTICAL);
   auto* font_row = new wxBoxSizer(wxHORIZONTAL);
   wxArrayString faces;
   faces.Add(L"По умолчанию");
@@ -376,7 +388,7 @@ ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxStrin
   faces.Add(L"Arial");
   faces.Add(L"Consolas");
   faces.Add(L"Cascadia Mono");
-  font_face_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, faces);
+  font_face_ = new ThemedChoice(extra_body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, faces);
   {
     int sel = 0;
     if (!server.ui_font.empty()) {
@@ -394,25 +406,25 @@ ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxStrin
     }
     font_face_->SetSelection(sel);
   }
-  font_pt_ = new wxTextCtrl(body, wxID_ANY,
+  font_pt_ = new wxTextCtrl(extra_body, wxID_ANY,
                             server.ui_font_pt > 0 ? std::to_wstring(server.ui_font_pt) : L"",
                             wxDefaultPosition, FromDIP(wxSize(48, -1)));
   style_text(font_pt_);
   font_row->Add(font_face_, 1, wxEXPAND | wxRIGHT, 8);
-  font_row->Add(new wxStaticText(body, wxID_ANY, L"pt"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
+  font_row->Add(new wxStaticText(extra_body, wxID_ANY, L"pt"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 4);
   font_row->Add(font_pt_, 0);
-  grid->Add(font_row, 1, wxEXPAND);
+  extra_grid->Add(font_row, 1, wxEXPAND);
 
-  auto* ignore_label = new wxStaticText(body, wxID_ANY, L"Не учитывать в статусе (цифры в деталях остаются):");
+  auto* ignore_label = new wxStaticText(extra_body, wxID_ANY, L"Не учитывать в статусе (цифры в деталях остаются):");
   ignore_label->SetName(L"muted");
   ignore_label->SetForegroundColour(Theme::muted());
-  ignore_ssh_ = new ThemedCheckBox(body, wxID_ANY, L"SSH (неудачные входы)");
-  ignore_oom_ = new ThemedCheckBox(body, wxID_ANY, L"OOM");
-  ignore_failed_ = new ThemedCheckBox(body, wxID_ANY, L"Упавшие службы");
-  ignore_reboot_ = new ThemedCheckBox(body, wxID_ANY, L"Нужна перезагрузка");
-  ignore_docker_ = new ThemedCheckBox(body, wxID_ANY, L"Docker unhealthy");
-  ignore_time_ = new ThemedCheckBox(body, wxID_ANY, L"Время");
-  ignore_net_ = new ThemedCheckBox(body, wxID_ANY, L"Сеть (рост ошибок)");
+  ignore_ssh_ = new ThemedCheckBox(extra_body, wxID_ANY, L"SSH (неудачные входы)");
+  ignore_oom_ = new ThemedCheckBox(extra_body, wxID_ANY, L"OOM");
+  ignore_failed_ = new ThemedCheckBox(extra_body, wxID_ANY, L"Упавшие службы");
+  ignore_reboot_ = new ThemedCheckBox(extra_body, wxID_ANY, L"Нужна перезагрузка");
+  ignore_docker_ = new ThemedCheckBox(extra_body, wxID_ANY, L"Docker unhealthy");
+  ignore_time_ = new ThemedCheckBox(extra_body, wxID_ANY, L"Время");
+  ignore_net_ = new ThemedCheckBox(extra_body, wxID_ANY, L"Сеть (рост ошибок)");
   ignore_ssh_->SetValue(server.health_ignore.ssh);
   ignore_oom_->SetValue(server.health_ignore.oom);
   ignore_failed_->SetValue(server.health_ignore.failed_units);
@@ -453,9 +465,26 @@ ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxStrin
 
   auto* root = new wxBoxSizer(wxVERTICAL);
   root->Add(grid, 0, wxEXPAND | wxALL, 12);
-  root->Add(ignore_label, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
-  root->Add(ignore_row1, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
-  root->Add(ignore_row2, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
+  body->SetMinSize(FromDIP(wxSize(540, -1)));
+  auto* advanced_button = make_button(body, L"Дополнительные параметры…", BtnIcon::None);
+  root->Add(advanced_button, 0, wxLEFT | wxRIGHT, 12);
+  auto* advanced = new wxBoxSizer(wxVERTICAL);
+  advanced->Add(extra_grid, 0, wxEXPAND | wxALL, 12);
+  advanced->Add(ignore_label, 0, wxEXPAND | wxLEFT | wxRIGHT, 12);
+  advanced->Add(ignore_row1, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+  advanced->Add(ignore_row2, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
+  extra_body->SetSizer(advanced);
+  extra_body->FitInside();
+  root->Add(extra_body, 0, wxEXPAND);
+  extra_body->Hide();
+  advanced_button->Bind(wxEVT_BUTTON, [this, extra_body, advanced_button](wxCommandEvent&) {
+    const bool show = !extra_body->IsShown();
+    extra_body->Show(show);
+    advanced_button->SetLabel(show ? L"Скрыть дополнительные параметры" : L"Дополнительные параметры…");
+    Fit();
+    Layout();
+    CentreOnParent();
+  });
   root->Add(error_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
   root->Add(btns, 0, wxEXPAND | wxALL, 12);
   body->SetSizer(root);
@@ -463,6 +492,8 @@ ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxStrin
   outer->Add(body, 1, wxEXPAND);
   SetSizer(outer);
   apply_dark(this);
+  Fit();
+  CentreOnParent();
 
   show_pw_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) {
 #ifdef __WXMSW__
@@ -590,6 +621,7 @@ void ServerDialog::on_ok(wxCommandEvent&) {
   result.ui_colour_dark = ui_colour_dark_;
   result.ui_colour_light = ui_colour_light_;
   result.provider = trim(std::string(provider_->GetValue().utf8_string()));
+  result.environment = static_cast<ServerEnvironment>(environment_->GetSelection());
   result.created_at = format_created_at_date(created_at_->GetValue());
   result.notes = std::string(notes_->GetValue().utf8_string());
   while (!result.notes.empty() && (result.notes.back() == '\n' || result.notes.back() == '\r')) {
@@ -1126,7 +1158,20 @@ void PresetDialog::refresh_preview() {
   preview_->ChangeValue(wxString::FromUTF8(oss.str()));
 }
 
+bool PresetDialog::confirm_destination(std::size_t count) {
+  const auto* server = config_.server_by_id(server_id_);
+  if (!server) return false;
+  const auto* group = config_.group_by_id(selected_group_id());
+  const auto name = wxString::FromUTF8(server->name.empty() ? server->host : server->name);
+  const auto group_name = group ? wxString::FromUTF8(group->name) : wxString(L"Общее");
+  const auto message = wxString::Format(L"VPS: %s (%s)\nГруппа: %s\nВыбрано шаблонов: %zu", name,
+                                        wxString::FromUTF8(server->host), group_name, count);
+  return ask_confirm(this, L"Применить пресеты", message, L"Применить", false,
+                     BtnIcon::Plus);
+}
+
 bool PresetDialog::apply_one(const PresetTemplate& tmpl, bool from_row) {
+  if (from_row && !confirm_destination(1)) return false;
   flush_server_params();
   const auto app = std::string(app_dir_->GetValue().utf8_string());
   const auto branch = std::string(branch_->GetValue().utf8_string());
@@ -1188,20 +1233,19 @@ bool PresetDialog::apply_one(const PresetTemplate& tmpl, bool from_row) {
 void PresetDialog::apply_selected() {
   int batch_added = 0, batch_updated = 0, batch_skipped = 0;
   const int a0 = added_count_, u0 = updated_count_, s0 = skipped_count_;
-  bool any = false;
+  std::vector<std::size_t> chosen;
   for (std::size_t i = 0; i < config_.presets.size(); ++i) {
     const auto& p = config_.presets[i];
-    const bool vis = filter_ == Filter::All || (filter_ == Filter::Deploy && p.category != kPresetCatServer) ||
-                     (filter_ == Filter::Server && p.category == kPresetCatServer);
-    if (!vis) continue;
-    if (i >= checked_.size() || !checked_[i]) continue;
-    any = true;
-    apply_one(p, false);
+    const bool visible = filter_ == Filter::All || (filter_ == Filter::Deploy && p.category != kPresetCatServer) ||
+                         (filter_ == Filter::Server && p.category == kPresetCatServer);
+    if (visible && i < checked_.size() && checked_[i]) chosen.push_back(i);
   }
-  if (!any) {
+  if (chosen.empty()) {
     wxMessageBox(L"Ничего не выбрано.", L"Пресеты", wxOK | wxICON_WARNING, this);
     return;
   }
+  if (!confirm_destination(chosen.size())) return;
+  for (auto index : chosen) apply_one(config_.presets[index], false);
   batch_added = added_count_ - a0;
   batch_updated = updated_count_ - u0;
   batch_skipped = skipped_count_ - s0;
@@ -2519,6 +2563,7 @@ bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& messag
       apply_dark(this);
       outer->SetSizeHints(this);
       if (parent) CentreOnParent();
+      if (!accept_default) cancel->SetFocus();
       accept->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
     }
   };

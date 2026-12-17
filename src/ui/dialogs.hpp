@@ -47,6 +47,7 @@ class ServerDialog : public PositionedDialog {
   ThemedCheckBox* show_pw_{};
   ThemedCheckBox* clear_pw_{};
   ThemedChoice* shell_{};
+  ThemedChoice* environment_{};
   ThemedCheckBox* health_{};
   wxPanel* colour_swatch_dark_{};
   wxPanel* colour_swatch_light_{};
@@ -92,6 +93,7 @@ class PresetDialog : public PositionedDialog {
   bool name_exists(const std::string& name) const;
   std::string unique_name(const std::string& base) const;
   std::string resolve_cwd(const ExpandedPreset& exp) const;
+  bool confirm_destination(std::size_t count);
   bool apply_one(const PresetTemplate& tmpl, bool from_row);
   void apply_selected();
   void edit_template(bool is_new);
@@ -147,6 +149,7 @@ class CommandDialog : public PositionedDialog {
   ThemedCheckBox* login_{};
   ThemedCheckBox* confirm_{};
   ThemedChoice* shell_{};
+  ThemedChoice* environment_{};
   ThemedChoice* preset_{};
   wxTextCtrl* comment_{};
   wxTextCtrl* text_{};

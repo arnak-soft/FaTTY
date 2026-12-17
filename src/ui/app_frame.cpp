@@ -43,6 +43,7 @@
 #include <wx/dialog.h>
 #include <wx/filedlg.h>
 #include <wx/filename.h>
+#include <wx/listctrl.h>
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
 #include <wx/panel.h>
@@ -69,21 +70,23 @@
 namespace fatty {
 namespace {
 
-wxString run_confirm_message(const Command& cmd, const std::string& server_name = {}) {
-  wxString msg = L"Выполнить «" + wxString::FromUTF8(cmd.name) + L"»";
-  if (!server_name.empty()) {
-    msg += L" на " + wxString::FromUTF8(server_name);
-  }
-  msg += L"?";
-  if (!cmd.comment.empty()) {
-    msg += L"\n\n" + wxString::FromUTF8(cmd.comment);
-  }
-  return msg;
+wxString server_address(const Server& server) {
+  return wxString::FromUTF8(server.username + "@" + server.host + ":" + std::to_string(server.port));
 }
 
-bool confirm_saved_run(wxWindow* parent, const Command& cmd, const std::string& server_name = {}) {
-  if (!cmd.confirm_before_run) return true;
-  return ask_confirm(parent, L"Запуск", run_confirm_message(cmd, server_name), L"Запустить", true, BtnIcon::Play);
+wxString server_target(const Server& server) {
+  return wxString::FromUTF8(server.name.empty() ? server.host : server.name) + L" · " +
+         server_address(server) + L" · " + wxString::FromUTF8(server_environment_label(server.environment));
+}
+
+bool confirm_saved_run(wxWindow* parent, const Command& cmd, const Server& server,
+                       const std::string* journal_command = nullptr) {
+  const bool production = server.environment == ServerEnvironment::Production;
+  if (!cmd.confirm_before_run && !production) return true;
+  auto message = L"Выполнить «" + wxString::FromUTF8(cmd.name) + L"»?\nVPS: " + server_target(server);
+  if (!cmd.comment.empty()) message += L"\n\n" + wxString::FromUTF8(cmd.comment);
+  return ask_confirm(parent, L"Запуск", message, L"Запустить", !production, BtnIcon::Play,
+                     production ? wxString::FromUTF8(journal_command ? *journal_command : cmd.command) : wxString{});
 }
 
 std::vector<std::string> moved_ids(std::vector<std::string> ids, int from, int to_before) {
@@ -199,6 +202,11 @@ AppFrame::AppFrame(Config config, SessionVault vault)
   refresh_servers(config_.settings.last_server_id);
   Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
     if (e.CanVeto() && !closing_for_install_) {
+      if (backup_maintenance_busy()) {
+        wxMessageBox(L"Дождитесь завершения операции с cron.", L"Резервные копии", wxOK | wxICON_INFORMATION, this);
+        e.Veto();
+        return;
+      }
       if (busy_) {
         if (!ask_confirm(this, L"Выход", L"Команда ещё выполняется. Выйти?", L"Выйти", false)) {
           e.Veto();
@@ -309,6 +317,7 @@ AppFrame::AppFrame(Config config, SessionVault vault)
     if (config_.settings.window_state == "zoomed") Maximize();
     if (config_.settings.sash_pos > 0) hsplit_->SetSashPosition(config_.settings.sash_pos);
     if (config_.settings.vsash_pos > 0) vsplit_->SetSashPosition(config_.settings.vsash_pos);
+    if (config_.settings.console_collapsed) set_console_collapsed(true);
     restore_columns();
     restoring_ = false;
     activate_shell_for_selected();
@@ -470,8 +479,8 @@ void AppFrame::build_ui() {
   first_page->SetSizer(page_sz);
   groups_nb_->AddPage(first_page, L"Общее");
   group_tab_ids_.push_back("");
-  auto* cadd = make_button(groups_page, L"Добавить", BtnIcon::Plus);
-  auto* presets = make_button(groups_page, L"Пресеты…", BtnIcon::List);
+  auto* cadd = add_command_btn_ = make_button(groups_page, L"Добавить", BtnIcon::Plus);
+  auto* presets = presets_btn_ = make_button(groups_page, L"Пресеты…", BtnIcon::List);
   auto* gadd = make_button(groups_page, L"Группа", BtnIcon::FolderPlus);
   gadd->SetToolTip(L"Новая группа. Правый клик по вкладке — переименовать или удалить.");
   // Пара — одно окно для переноса: на узкой панели «Запустить» и «Стоп» не разъезжаются.
@@ -494,6 +503,12 @@ void AppFrame::build_ui() {
   add_btn(cbtns, run_pair);
   auto* gs = new wxBoxSizer(wxVERTICAL);
   gs->Add(groups_nb_, 1, wxEXPAND);
+  command_details_ = new wxTextCtrl(groups_page, wxID_ANY, L"", wxDefaultPosition, FromDIP(wxSize(-1, 100)),
+                                    wxTE_MULTILINE | wxTE_READONLY);
+  command_details_->SetName(L"Детали команды");
+  style_text(command_details_, true);
+  gs->Add(command_details_, 0, wxEXPAND | wxTOP, gap);
+  command_details_->Hide();
   gs->Add(cbtns, 0, wxEXPAND | wxTOP, pad);
   groups_page->SetSizer(gs);
 
@@ -540,13 +555,13 @@ void AppFrame::build_ui() {
     e.Skip();
   });
 
-  server_heading_ = new wxStaticText(right, wxID_ANY, L"");
+  server_heading_ = new wxStaticText(right, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
   server_heading_->SetName(L"heading");
   server_meta_ = new wxStaticText(right, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
   server_meta_->SetName(L"muted");
-  auto* head = new wxBoxSizer(wxHORIZONTAL);
-  head->Add(server_heading_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
-  head->Add(server_meta_, 1, wxALIGN_CENTER_VERTICAL);
+  auto* head = new wxBoxSizer(wxVERTICAL);
+  head->Add(server_heading_, 0, wxEXPAND);
+  head->Add(server_meta_, 0, wxEXPAND | wxTOP, FromDIP(2));
 
   auto* mode_row = new wxBoxSizer(wxHORIZONTAL);
   mode_btns_.clear();
@@ -599,7 +614,7 @@ void AppFrame::build_ui() {
   ts->Add(hsplit_, 1, wxEXPAND);
   top->SetSizer(ts);
 
-  auto* bottom = new wxPanel(vsplit_);
+  auto* bottom = bottom_panel_ = new wxPanel(vsplit_);
   bottom_nb_ = new RoundedNotebook(bottom);
 
   auto* outp = new wxPanel(bottom_nb_);
@@ -664,7 +679,9 @@ void AppFrame::build_ui() {
   auto* bottom_sz = new wxBoxSizer(wxVERTICAL);
   bottom_sz->Add(bottom_nb_, 1, wxEXPAND);
   bottom->SetSizer(bottom_sz);
+  vsplit_->SetWindowStyleFlag(vsplit_->GetWindowStyleFlag() & ~wxSP_PERMIT_UNSPLIT);
   vsplit_->SplitHorizontally(top, bottom, FromDIP(420));
+  vsplit_->Bind(wxEVT_SPLITTER_DOUBLECLICKED, [](wxSplitterEvent& e) { e.Veto(); });
 
   shell_connect_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { shell_connect(); });
   shell_disconnect_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { shell_disconnect(); });
@@ -698,21 +715,19 @@ void AppFrame::build_ui() {
   });
   queue_btn_ = make_button(status_bar, L"Очередь", BtnIcon::List);
   queue_btn_->Disable();
-  queue_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-    if (!runs_ || !runs_->has_queue()) return;
-    wxMenu menu;
-    auto* resume = menu.Append(wxID_ANY, L"Продолжить очередь");
-    resume->Enable(runs_->queue_paused() && !busy_);
-    auto* clear = menu.Append(wxID_ANY, L"Очистить очередь");
-    menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { runs_->continue_queue(); }, resume->GetId());
-    menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { runs_->clear_run_queue(); }, clear->GetId());
-    show_themed_menu(queue_btn_, &menu, queue_btn_->ClientToScreen(wxPoint(0, queue_btn_->GetSize().y)));
+  queue_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { open_queue(); });
+  console_btn_ = make_button(status_bar, L"Свернуть вывод", BtnIcon::None);
+  console_btn_->SetToolTip(L"Свернуть или открыть панель «Вывод / Shell»");
+  console_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    set_console_collapsed(vsplit_->IsSplit());
+    persist();
   });
   auto* sbs = new wxBoxSizer(wxHORIZONTAL);
   sbs->Add(status_, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, pad);
   sbs->Add(config_save_notice_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   sbs->Add(config_retry_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   sbs->Add(queue_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
+  sbs->Add(console_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   sbs->Add(busy_gauge_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   status_bar->SetSizer(sbs);
   status_bar->SetMinSize(wxSize(-1, FromDIP(26)));
@@ -777,6 +792,9 @@ void AppFrame::build_ui() {
       if (health_panel_) health_panel_->reload();
     }
   });
+  auto on_command_selection = [this](wxListEvent&) { update_command_details(); };
+  commands_->Bind(wxEVT_LIST_ITEM_SELECTED, on_command_selection);
+  commands_->Bind(wxEVT_LIST_ITEM_DESELECTED, on_command_selection);
   commands_->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent&) { request_saved_runs(); });
   commands_->Bind(wxEVT_LIST_COL_CLICK, [this](wxListEvent& e) {
     const auto ids = command_column_ids();
@@ -793,7 +811,7 @@ void AppFrame::build_ui() {
   });
   commands_->Bind(wxEVT_LIST_COL_END_DRAG, [this](wxListEvent& e) {
     if (e.GetInt() >= 0) {
-      config_.settings.column_order["commands"] =
+      config_.settings.column_order[config_.settings.extended_command_columns ? "commands" : "commands_compact"] =
           moved_ids(command_column_ids(), e.GetColumn(), e.GetInt());
       apply_command_sort_visual();
     }
@@ -808,9 +826,15 @@ void AppFrame::build_ui() {
     dlg.setup_layout(&config_.settings, "server", false, [this] { persist(); });
     if (dlg.ShowModal() == wxID_OK && dlg.accepted) {
       remember_hosting_provider(config_.settings, dlg.result.provider);
+      const bool first_server = config_.servers.empty();
       config_.servers.push_back(dlg.result);
-      persist();
       refresh_servers(dlg.result.id);
+      if (persist() && first_server && ask_confirm(this, L"VPS добавлен",
+                                   L"Проверить подключение к " + server_target(dlg.result) + L"?",
+                                   L"Проверить подключение", false, BtnIcon::Play)) {
+        run_command(dlg.result, "echo OK && hostname && whoami && pwd", 30, true,
+                    "Проверка " + dlg.result.name, "", "test");
+      }
     }
   });
   tools->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { show_tools_menu(); });
@@ -853,8 +877,8 @@ void AppFrame::build_ui() {
     dlg.ShowModal();
     if (dlg.dirty()) {
       persist();
-      refresh_commands();
       rebuild_group_tabs();
+      refresh_commands();
     }
     if (dlg.added_count() || dlg.updated_count() || dlg.skipped_count()) {
       status_->SetLabel(wxString::Format(L"Пресеты: добавлено %d, обновлено %d, пропущено %d", dlg.added_count(),
@@ -890,12 +914,9 @@ void AppFrame::build_ui() {
     auto* s = selected_server();
     auto cmd = trim(std::string(quick_->GetValue().utf8_string()));
     if (!s || cmd.empty()) return;
-    if (config_.settings.confirm_before_run) {
-      const auto target = wxString::FromUTF8(s->name + " · " + s->username + "@" + s->host + ":" +
-                                             std::to_string(s->port));
-      if (!ask_confirm(this, L"Разовая команда", L"VPS: " + target, L"Запустить", false,
-                       BtnIcon::Play, wxString::FromUTF8(cmd))) return;
-    }
+    if ((config_.settings.confirm_before_run || s->environment == ServerEnvironment::Production) &&
+        !ask_confirm(this, L"Разовая команда", L"VPS: " + server_target(*s), L"Запустить", false,
+                     BtnIcon::Play, wxString::FromUTF8(cmd))) return;
     push_quick_history(cmd);
     run_command(*s, cmd, config_.settings.default_command_timeout, true, "разовая команда", "", "quick");
     quick_->ChangeValue(wxEmptyString);
@@ -1014,15 +1035,15 @@ void AppFrame::show_journal() {
         return;
       }
       if (auto* c = config_.command_by_id(e.command_id)) {
-        if (!confirm_saved_run(this, *c, s->name)) return;
+        if (!confirm_saved_run(this, *c, *s, &e.command)) return;
         run_command(*s, e.command, e.timeout_sec, e.login_shell, e.title.empty() ? "журнал" : e.title, e.command_id,
                     e.kind, {}, command_run_working_dir(config_, *c), c->cd_before_run);
         return;
       }
-      if (config_.settings.confirm_before_run) {
-        if (!ask_confirm(this, L"Запуск", L"Повторить команду из журнала?", L"Запустить", true, BtnIcon::Play))
-          return;
-      }
+      const bool production = s->environment == ServerEnvironment::Production;
+      if ((config_.settings.confirm_before_run || production) &&
+          !ask_confirm(this, L"Запуск", L"Повторить команду из журнала?\nVPS: " + server_target(*s),
+                       L"Запустить", !production, BtnIcon::Play, wxString::FromUTF8(e.command))) return;
       run_command(*s, e.command, e.timeout_sec, e.login_shell, e.title.empty() ? "журнал" : e.title, e.command_id,
                   e.kind);
     }, &config_.settings, [this] { persist(); });
@@ -1429,7 +1450,12 @@ void AppFrame::open_settings() {
   dlg.ShowModal();
 }
 
+bool AppFrame::backup_maintenance_busy() const {
+  return backup_panel_ && backup_panel_->maintenance_busy();
+}
+
 bool AppFrame::files_busy() const {
+  if (backup_maintenance_busy()) return true;
   for (const auto& pair : files_windows_) {
     if (pair.second && pair.second->is_busy()) return true;
   }
@@ -1437,7 +1463,7 @@ bool AppFrame::files_busy() const {
 }
 
 bool AppFrame::request_close_for_install() {
-  if (!persist()) return false;
+  if (backup_maintenance_busy() || !persist()) return false;
   closing_for_install_ = true;
   if (session_) session_->cancel();
   if (health_) health_->stop();
@@ -1464,9 +1490,10 @@ bool AppFrame::persist() {
   if (!normal_geometry_.empty()) config_.settings.window_geometry = normal_geometry_;
   config_.settings.window_state = window_maximized_ ? "zoomed" : "normal";
   if (hsplit_) config_.settings.sash_pos = hsplit_->GetSashPosition();
-  if (vsplit_) config_.settings.vsash_pos = vsplit_->GetSashPosition();
+  if (vsplit_ && vsplit_->IsSplit()) config_.settings.vsash_pos = vsplit_->GetSashPosition();
   store_list_columns(servers_, config_.settings, "servers", server_column_ids());
-  store_list_columns(commands_, config_.settings, "commands", command_column_ids());
+  store_list_columns(commands_, config_.settings,
+                     config_.settings.extended_command_columns ? "commands" : "commands_compact", command_column_ids());
   if (auto* s = selected_server()) {
     config_.settings.last_server_id = s->id;
     config_.settings.last_group_by_server[s->id] = current_group_id();
@@ -1634,6 +1661,7 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
     if (s.archived != show_archived_servers_) continue;
     if (!q.empty()) {
       auto hay = to_lower(s.name + " " + s.username + " " + s.host + " " + s.provider + " " + s.notes + " " +
+                           server_environment_label(s.environment) + " " +
                           s.created_at);
       if (hay.find(q) == std::string::npos) continue;
     }
@@ -1838,6 +1866,8 @@ void AppFrame::rebuild_group_tabs() {
 }
 
 void AppFrame::refresh_commands() {
+  const auto* previous = selected_command();
+  const auto keep = previous ? previous->id : config_.settings.last_command_id;
   commands_->DeleteAllItems();
   visible_command_ids_.clear();
   auto* s = selected_server();
@@ -1854,6 +1884,7 @@ void AppFrame::refresh_commands() {
     if (status_) status_->SetLabel(L"Показан сохранённый порядок");
   }
   if (!s) {
+    update_command_details();
     commands_->set_empty_hint(L"Сначала выберите VPS слева.");
     apply_command_sort_visual();
     update_server_heading();
@@ -1862,8 +1893,10 @@ void AppFrame::refresh_commands() {
     return;
   }
   auto cmds = config_.commands_for(s->id, group);
+  add_command_btn_->SetLabel(cmds.empty() ? L"Добавить команду" : L"Добавить");
+  presets_btn_->SetLabel(cmds.empty() ? L"Выбрать пресет…" : L"Пресеты…");
   if (cmds.empty()) {
-    commands_->set_empty_hint(L"В этой группе команд нет.\n«Добавить» или «Пресеты…».");
+    commands_->set_empty_hint(L"В этой группе ещё нет команд.");
   } else {
     commands_->set_empty_hint(L"");
   }
@@ -1900,13 +1933,14 @@ void AppFrame::refresh_commands() {
               {"avg", avg}});
     style_list_row(commands_, row, colour);
     visible_command_ids_.push_back(c.id);
-    if (c.id == config_.settings.last_command_id) sel = row;
+    if (c.id == keep) sel = row;
   }
   apply_command_sort_visual();
   if (sel >= 0) {
     commands_->SetItemState(sel, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
                             wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
   }
+  update_command_details();
   update_server_heading();
   update_cwd_label();
   refresh_bundles();
@@ -1925,14 +1959,12 @@ void AppFrame::update_server_heading() {
   } else {
     server_heading_->SetLabel(wxString::FromUTF8(s->name.empty() ? s->host : s->name));
     if (server_meta_) {
-      std::string meta = s->username + "@" + s->host + ":" + std::to_string(s->port);
-      if (!s->provider.empty()) meta += " · " + s->provider;
-      if (!s->created_at.empty()) meta += " · с " + s->created_at;
-      server_meta_->SetLabel(wxString::FromUTF8(meta));
+      const auto meta = wxString::FromUTF8(server_environment_label(s->environment)) + L"  ·  " + server_address(*s);
+      server_meta_->SetLabel(meta);
       if (!s->notes.empty()) {
-        server_meta_->SetToolTip(wxString::FromUTF8(s->notes));
+        server_meta_->SetToolTip(meta + L"\n" + wxString::FromUTF8(s->notes));
       } else {
-        server_meta_->UnsetToolTip();
+        server_meta_->SetToolTip(meta);
       }
     }
     if (!s->notes.empty()) {
@@ -1988,6 +2020,11 @@ void AppFrame::apply_server_appearance() {
 }
 
 std::vector<std::string> AppFrame::command_column_ids() const {
+  if (!config_.settings.extended_command_columns) {
+    std::vector<std::string> available{"name", "result", "last"};
+    auto saved = config_.settings.column_order.find("commands_compact");
+    return saved == config_.settings.column_order.end() ? available : prefer_order(available, saved->second);
+  }
   std::vector<std::string> available{"result", "name", "command", "comment", "last", "avg"};
   if (config_.settings.show_command_folder_column) {
     available = {"result", "folder", "name", "command", "comment", "last", "avg"};
@@ -2007,7 +2044,7 @@ std::vector<std::string> AppFrame::command_column_ids() const {
 }
 
 std::vector<std::string> AppFrame::server_column_ids() const {
-  std::vector<std::string> available{"name", "health", "host", "provider"};
+  std::vector<std::string> available{"name", "health", "environment", "host", "provider"};
   auto it = config_.settings.column_order.find("servers");
   if (it == config_.settings.column_order.end()) return available;
   return prefer_order(available, it->second);
@@ -2025,6 +2062,8 @@ void AppFrame::setup_server_columns() {
       servers_->AppendColumn(L"Адрес", wxLIST_FORMAT_LEFT, FromDIP(180));
     } else if (id == "health") {
       servers_->AppendColumn(L"Состояние", wxLIST_FORMAT_LEFT, FromDIP(78));
+    } else if (id == "environment") {
+      servers_->AppendColumn(L"Окружение", wxLIST_FORMAT_LEFT, FromDIP(105));
     } else if (id == "provider") {
       servers_->AppendColumn(L"Провайдер", wxLIST_FORMAT_LEFT, FromDIP(110));
     } else {
@@ -2099,7 +2138,7 @@ void AppFrame::setup_command_columns() {
       commands_->AppendColumn(L"Название", wxLIST_FORMAT_LEFT, FromDIP(160));
     }
   }
-  auto it = config_.settings.column_widths.find("commands");
+  auto it = config_.settings.column_widths.find(config_.settings.extended_command_columns ? "commands" : "commands_compact");
   if (it != config_.settings.column_widths.end()) {
     apply_list_columns(commands_, it->second, ids);
   }
@@ -2301,13 +2340,17 @@ void AppFrame::refresh_bundles() {
 }
 
 void AppFrame::append_output(const std::string& text, const wxColour* colour) {
+  if (!vsplit_->IsSplit() && !console_unread_ && !text.empty()) {
+    console_unread_ = true;
+    update_console_button();
+  }
   if (shell_takes_automation()) {
     const std::string id = busy_server_id_;
     TerminalView* term = nullptr;
     auto it = shells_.find(id);
     if (it != shells_.end()) term = it->second.terminal;
     if (bottom_nb_ && bottom_nb_->GetSelection() != 1) bottom_nb_->SetSelection(1);
-    if (id == shell_active_id_) {
+    if (id == shell_active_id_ && vsplit_->IsSplit()) {
       CallAfter([this] {
         if (auto* t = active_terminal()) t->SetFocus();
       });
@@ -2513,7 +2556,7 @@ void AppFrame::set_busy(bool busy) {
     busy_gauge_->Show();
     busy_gauge_->Pulse();
     busy_timer_.Start(250);
-    if (shell_takes_automation()) {
+    if (shell_takes_automation() && vsplit_->IsSplit()) {
       if (bottom_nb_ && bottom_nb_->GetSelection() != 1) bottom_nb_->SetSelection(1);
       CallAfter([this] {
         if (auto* t = active_terminal()) t->SetFocus();
@@ -2533,7 +2576,7 @@ void AppFrame::set_busy(bool busy) {
       settle_shell_after_run();
       busy_server_id_.clear();
     }
-    if (session_automation_to_shell_ && active_shell() && active_shell()->running() &&
+    if (vsplit_->IsSplit() && session_automation_to_shell_ && active_shell() && active_shell()->running() &&
         bottom_nb_ && bottom_nb_->GetSelection() == 1) {
       CallAfter([this] {
         if (auto* t = active_terminal()) t->SetFocus();
@@ -2733,6 +2776,121 @@ void AppFrame::update_queue_button() {
   queue_btn_->SetLabel(label);
   queue_btn_->Enable(pending > 0);
   queue_btn_->GetParent()->Layout();
+  if (refresh_queue_view_) refresh_queue_view_();
+}
+
+void AppFrame::open_queue() {
+  if (!runs_) return;
+  wxDialog dialog(this, wxID_ANY, L"Очередь запусков", wxDefaultPosition, wxDefaultSize,
+                  wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+  auto* body = new wxPanel(&dialog);
+  auto* list = new wxListCtrl(body, wxID_ANY, wxDefaultPosition, body->FromDIP(wxSize(560, 220)),
+                              wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_HRULES);
+  list->AppendColumn(L"№", wxLIST_FORMAT_RIGHT, body->FromDIP(42));
+  list->AppendColumn(L"Действие", wxLIST_FORMAT_LEFT, body->FromDIP(270));
+  list->AppendColumn(L"VPS", wxLIST_FORMAT_LEFT, body->FromDIP(210));
+  auto* state = new wxStaticText(body, wxID_ANY, L"");
+  auto* resume = make_button(body, L"Продолжить", BtnIcon::Play);
+  auto* remove = make_button(body, L"Отменить выбранное", BtnIcon::Trash);
+  auto* clear = make_button(body, L"Очистить очередь", BtnIcon::Clear);
+  auto* close = make_button(body, L"Закрыть", BtnIcon::None, wxID_CANCEL);
+  auto* buttons = new wxWrapSizer(wxHORIZONTAL);
+  for (auto* button : {resume, remove, clear, close}) buttons->Add(button, 0, wxRIGHT | wxBOTTOM, 8);
+  auto* contents = new wxBoxSizer(wxVERTICAL);
+  contents->Add(state, 0, wxEXPAND | wxBOTTOM, 8);
+  contents->Add(list, 1, wxEXPAND | wxBOTTOM, 12);
+  contents->Add(buttons, 0, wxEXPAND);
+  body->SetSizer(contents);
+  auto* outer = new wxBoxSizer(wxVERTICAL);
+  outer->Add(body, 1, wxEXPAND | wxALL, 12);
+  dialog.SetSizerAndFit(outer);
+  bind_escape_close(&dialog);
+  apply_dark(&dialog);
+  dialog.CentreOnParent();
+
+  std::vector<std::uint64_t> ids;
+  auto selected_id = [&] {
+    const auto row = list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+    return row >= 0 && static_cast<std::size_t>(row) < ids.size() ? ids[static_cast<std::size_t>(row)] : 0;
+  };
+  auto update_buttons = [&] {
+    resume->Enable(runs_->queue_paused() && !busy_ && runs_->has_queue());
+    remove->Enable(selected_id() != 0);
+    clear->Enable(runs_->has_queue());
+  };
+  refresh_queue_view_ = [&] {
+    const auto keep = selected_id();
+    list->Freeze();
+    list->DeleteAllItems();
+    ids.clear();
+    for (const auto& job : runs_->queued_jobs()) {
+      const auto row = static_cast<long>(ids.size());
+      list->InsertItem(row, wxString::Format(L"%ld", row + 1));
+      const bool bundle = job.type == QueuedJob::Type::Bundle;
+      auto action = wxString::FromUTF8(bundle ? "Связка: " + job.bundle_name : job.title);
+      if (job.kind == "quick") action += L": " + wxString::FromUTF8(job.command).BeforeFirst('\n');
+      list->SetItem(row, 1, action);
+      list->SetItem(row, 2, wxString::FromUTF8(job.server.name.empty() ? job.server.host : job.server.name));
+      ids.push_back(job.id);
+      if (job.id == keep) list->SetItemState(row, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
+    }
+    list->Thaw();
+    state->SetLabel(ids.empty() ? L"В очереди пока нет запусков." :
+                    (runs_->queue_paused() ? L"Очередь на паузе." : L"Ожидающие запуски"));
+    update_buttons();
+  };
+  list->Bind(wxEVT_LIST_ITEM_SELECTED, [&](wxListEvent&) { update_buttons(); });
+  list->Bind(wxEVT_LIST_ITEM_DESELECTED, [&](wxListEvent&) { update_buttons(); });
+  resume->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { runs_->continue_queue(); });
+  remove->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+    if (const auto id = selected_id()) runs_->remove_queued_job(id);
+  });
+  clear->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { runs_->clear_run_queue(); });
+  refresh_queue_view_();
+  dialog.ShowModal();
+  refresh_queue_view_ = {};
+}
+
+void AppFrame::update_command_details() {
+  if (!command_details_) return;
+  const auto selected = selected_commands();
+  const bool show = selected.size() == 1;
+  if (show) {
+    const auto& cmd = *selected.front();
+    auto directory = cmd.cd_before_run ? command_run_working_dir(config_, cmd) : std::string{};
+    auto text = L"Каталог: " + (directory.empty() ? wxString(L"текущий на VPS") : wxString::FromUTF8(directory));
+    if (auto it = command_stats_.find(cmd.id); it != command_stats_.end()) {
+      text += wxString::Format(L"  ·  Запусков: %d", it->second.run_count);
+      text += L"  ·  Среднее время: " + wxString::FromUTF8(format_duration(it->second.average_sec));
+    }
+    if (!cmd.comment.empty()) text += L"\n" + wxString::FromUTF8(cmd.comment);
+    text += L"\n\n" + wxString::FromUTF8(cmd.command);
+    if (command_details_->GetValue() != text) command_details_->ChangeValue(text);
+  }
+  command_details_->Show(show);
+  command_details_->GetParent()->Layout();
+}
+
+void AppFrame::set_console_collapsed(bool collapsed) {
+  if (collapsed && vsplit_->IsSplit()) {
+    config_.settings.vsash_pos = vsplit_->GetSashPosition();
+    vsplit_->Unsplit(bottom_panel_);
+  } else if (!collapsed && !vsplit_->IsSplit()) {
+    const int height = vsplit_->GetClientSize().y;
+    const int pane = vsplit_->GetMinimumPaneSize();
+    const int preferred = config_.settings.vsash_pos > 0 ? config_.settings.vsash_pos : height * 2 / 3;
+    vsplit_->SplitHorizontally(vsplit_->GetWindow1(), bottom_panel_, std::clamp(preferred, pane, std::max(pane, height - pane)));
+    console_unread_ = false;
+  }
+  config_.settings.console_collapsed = !vsplit_->IsSplit();
+  update_console_button();
+}
+
+void AppFrame::update_console_button() {
+  if (!console_btn_) return;
+  console_btn_->SetLabel(vsplit_->IsSplit() ? L"Свернуть вывод" :
+                         (console_unread_ ? L"Новый вывод" : L"Показать вывод"));
+  console_btn_->GetParent()->Layout();
 }
 
 void AppFrame::update_busy_indicator() {
@@ -2768,7 +2926,7 @@ void AppFrame::request_saved_runs() {
   int started = 0;
   for (auto* c : cmds) {
     if (!c) continue;
-    if (!confirm_saved_run(this, *c, s->name)) continue;
+    if (!confirm_saved_run(this, *c, *s)) continue;
     run_command(*s, c->command, c->timeout_sec, c->login_shell, c->name, c->id, "command", {},
                 command_run_working_dir(config_, *c), c->cd_before_run);
     ++started;
@@ -2803,6 +2961,7 @@ void AppFrame::advance_command_selection() {
   commands_->SetItemState(next, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
                           wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
   config_.settings.last_command_id = visible_command_ids_[static_cast<std::size_t>(next)];
+  update_command_details();
 }
 
 void AppFrame::run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
@@ -2859,7 +3018,7 @@ void AppFrame::open_bundle_steps() {
           return;
         }
         wxWindow* parent = steps ? static_cast<wxWindow*>(steps) : this;
-        if (!confirm_saved_run(parent, *c, srv->name)) return;
+        if (!confirm_saved_run(parent, *c, *srv)) return;
         if (steps) steps->await_step(c->id, c->name);
         run_command(*srv, c->command, c->timeout_sec, c->login_shell, c->name, c->id, "command", {},
                     command_run_working_dir(config_, *c), c->cd_before_run);
@@ -2896,8 +3055,7 @@ void AppFrame::start_bundle(const std::string& bundle_id_override) {
     return;
   }
   const int pause = b->interval_sec;
-  const auto target = wxString::FromUTF8(s->name + " · " + s->username + "@" + s->host + ":" +
-                                         std::to_string(s->port));
+  const auto target = server_target(*s);
   const auto message = wxString::Format(L"Запустить связку «%s»?\nVPS: %s\nПауза между шагами: %d с.",
                                         wxString::FromUTF8(b->name), target, pause);
   wxString details;
@@ -3028,6 +3186,10 @@ void AppFrame::export_config(const std::string& preselect_server_id) {
 }
 
 void AppFrame::import_config() {
+  if (backup_maintenance_busy()) {
+    wxMessageBox(L"Дождитесь завершения операции с cron.", L"Импорт", wxOK | wxICON_INFORMATION, this);
+    return;
+  }
   wxFileDialog dlg(this, L"Импорт", L"", L"", L"JSON|*.json", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
   if (dlg.ShowModal() != wxID_OK) return;
   const wxString filename = wxFileName(dlg.GetPath()).GetFullName();
@@ -3037,6 +3199,14 @@ void AppFrame::import_config() {
     const bool has_settings = data.contains("settings") && data["settings"].is_object();
     const ImportChoice opt = ask_import_options(this, filename, preview, has_settings);
     if (!opt.accepted || opt.mode == ImportApply::Cancel) return;
+    if (opt.mode != ImportApply::Merge &&
+        std::any_of(config_.backup_jobs.begin(), config_.backup_jobs.end(), [](const BackupJob& job) {
+          return job.cron_installed;
+        })) {
+      wxMessageBox(L"Перед заменой списка VPS снимите серверные расписания резервного копирования.",
+                   L"Импорт", wxOK | wxICON_INFORMATION, this);
+      return;
+    }
     auto filtered = filter_export_servers(std::move(data), opt.servers);
     if (!opt.settings) filtered.erase("settings");
     const char* how = opt.mode == ImportApply::Merge ? "merge" : "replace";
@@ -3258,6 +3428,16 @@ void AppFrame::show_servers_context_menu(long row) {
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     auto* s = selected_server();
     if (!s) return;
+    const auto has_cron = std::any_of(config_.backup_jobs.begin(), config_.backup_jobs.end(),
+                                    [s](const BackupJob& job) {
+      return (job.source_server_id == s->id || job.dest_server_id == s->id) &&
+             job.cron_installed;
+    });
+    if (backup_maintenance_busy() || has_cron) {
+      wxMessageBox(L"Сначала завершите операцию с cron и снимите расписания связанных заданий.",
+                   L"Удалить VPS", wxOK | wxICON_INFORMATION, this);
+      return;
+    }
     if (!ask_confirm(this, L"Удалить VPS",
                      L"Удалить «" + wxString::FromUTF8(s->name) +
                          L"» навсегда?\nКоманды, группы, связки и задания резерва этого VPS тоже удалятся.",

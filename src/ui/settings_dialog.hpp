@@ -38,6 +38,7 @@ class SettingsDialog : public PositionedDialog {
   ThemedCheckBox* shell_follow_cwd_{};
   ThemedCheckBox* advance_command_{};
   ThemedCheckBox* show_folder_col_{};
+  ThemedCheckBox* extended_columns_{};
   ThemedCheckBox* notify_unfocused_{};
   ThemedCheckBox* backup_{};
   ThemedChoice* theme_{};

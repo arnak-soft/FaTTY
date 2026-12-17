@@ -22,6 +22,7 @@ namespace fatty {
 
 /// Элемент общей очереди: одиночная команда или связка целиком.
 struct QueuedJob {
+  std::uint64_t id = 0;
   enum class Type { Command, Bundle } type = Type::Command;
   Server server;
   // Command
@@ -86,11 +87,14 @@ class RunController {
   bool queue_paused() const { return queue_paused_; }
   std::size_t queue_size() const { return run_queue_.size(); }
   bool has_queue() const { return !run_queue_.empty(); }
+  const std::deque<QueuedJob>& queued_jobs() const { return run_queue_; }
+  void remove_queued_job(std::uint64_t id);
 
  private:
   Host host_;
   std::deque<QueuedJob> run_queue_;
   bool queue_paused_ = false;
+  std::uint64_t next_job_id_ = 1;
   bool is_occupied() const;
   void enqueue_job(QueuedJob job, const std::string& label);
   void start_ssh_run(Server server, std::string command, int timeout, bool login_shell, std::string title,
