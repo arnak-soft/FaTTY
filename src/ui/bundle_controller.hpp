@@ -13,6 +13,14 @@
 
 namespace fatty {
 
+struct BundleAttempt {
+  std::string server_id;
+  std::vector<Command> steps;
+  std::vector<std::string> results;
+  JournalEntry failed_run;
+  int failed_step = -1;
+};
+
 class BundleController {
  public:
   struct Host {
@@ -26,6 +34,8 @@ class BundleController {
     std::function<void(const std::string&)> set_status;
     std::function<void(const Server&, const Command&, std::function<void(int, std::string)> on_done)> run_step;
     std::function<void(const std::string& bundle_id, const std::string& name, const std::string& reason)> on_finished;
+    std::function<void(const std::string&, const std::string&, const std::vector<Command>&)> on_begin;
+    std::function<void(const std::string&, int, const std::string&)> on_step;
     std::shared_ptr<Journal> journal;
   };
 

@@ -224,6 +224,7 @@ std::string format_signed_kib(long long delta_kb);
 std::string format_signed_pct(double delta_pct);
 std::string format_uptime_sec(double seconds);
 std::string format_health_when(double unix_ts, double now_unix = 0);
+std::string format_health_freshness(const HealthSnapshot& snapshot, double now_unix = 0);
 std::string format_health_span(double older_ts, double newer_ts);
 std::string format_interval_label(int seconds);
 

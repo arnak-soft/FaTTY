@@ -15,6 +15,8 @@
 
 namespace fatty {
 
+class RoundButton;
+
 class BackupJournalWindow : public wxFrame {
  public:
   BackupJournalWindow(wxWindow* parent, std::shared_ptr<BackupJournal> journal,
@@ -24,6 +26,8 @@ class BackupJournalWindow : public wxFrame {
  private:
   void reload();
   void delete_selected();
+  void update_details();
+  const BackupJournalEntry* selected() const;
 
   std::shared_ptr<BackupJournal> journal_;
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
@@ -31,6 +35,7 @@ class BackupJournalWindow : public wxFrame {
   wxListCtrl* list_{};
   wxTextCtrl* detail_{};
   wxTextCtrl* filter_{};
+  RoundButton* archive_action_{};
   int listener_id_ = 0;
 };
 

@@ -15,6 +15,9 @@
 
 namespace fatty {
 
+struct BundleAttempt;
+class RoundButton;
+
 class BundleStepsWindow : public wxFrame {
  public:
   BundleStepsWindow(wxWindow* parent, Config& config, const std::map<std::string, CommandRunStats>* command_stats,
@@ -23,6 +26,7 @@ class BundleStepsWindow : public wxFrame {
                     std::function<void()> persist = {});
   void show_bundle(const std::string& bundle_id);
   void refresh();
+  void show_attempt(const BundleAttempt* attempt, std::function<void()> retry);
   void await_step(const std::string& command_id, const std::string& name);
   void notify_bundle_finished(const std::string& bundle_id, const std::string& name, const std::string& reason);
   /// Перекрасить окно в цвет VPS этой связки (не зависит от выбранного VPS в главном окне).
@@ -52,6 +56,9 @@ class BundleStepsWindow : public wxFrame {
   wxPanel* accent_bar_{};
   StripedListCtrl* list_{};
   wxStaticText* hint_{};
+  const BundleAttempt* attempt_ = nullptr;
+  std::function<void()> on_retry_;
+  RoundButton* retry_{};
   wxStaticText* detail_title_{};
   wxStaticText* detail_group_{};
   wxStaticText* detail_folder_{};

@@ -154,6 +154,14 @@ void BackupMonitor::start_job(const std::string& job_id, bool manual) {
     entry.status = result.status.empty() ? (result.ok ? "ok" : "error") : result.status;
     entry.error = result.error;
     entry.archive_name = result.archive_name;
+    entry.archive_path = result.archive_path;
+    entry.archive_local = result.archive_local;
+    if (!entry.archive_path.empty() && !entry.archive_local && job) {
+      const auto& destination_id = job->dest_kind == BackupDestKind::SameVps ? job->source_server_id : job->dest_server_id;
+      if (const auto* server = cfg.server_by_id(destination_id)) {
+        entry.dest_label += " · " + (server->name.empty() ? server->host : server->name + " (" + server->host + ")");
+      }
+    }
     entry.archive_bytes = result.archive_bytes;
     entry.log = std::move(log_buf);
 
@@ -166,6 +174,7 @@ void BackupMonitor::start_job(const std::string& job_id, bool manual) {
         saved->last_error = result.error;
         saved->last_run_unix = unix_now();
         if (result.ok && job) {
+          saved->last_success_unix = saved->last_run_unix;
           saved->last_archive_name = job->last_archive_name;
           saved->last_archive_bytes = job->last_archive_bytes;
         }

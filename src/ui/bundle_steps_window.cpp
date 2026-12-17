@@ -2,6 +2,7 @@
 
 #include "core/store.hpp"
 #include "ui/layout.hpp"
+#include "ui/bundle_controller.hpp"
 #include "ui/theme.hpp"
 #include "ui/widgets.hpp"
 
@@ -52,9 +53,13 @@ BundleStepsWindow::BundleStepsWindow(wxWindow* parent, Config& config,
   hint_->Wrap(FromDIP(740));
   auto* run_bundle_btn = accent_button(panel, L"Запустить связку", BtnIcon::Play);
   auto* run = accent_button(panel, L"Запустить шаг  (F5)", BtnIcon::Play);
+  retry_ = make_button(panel, L"Повторить упавший шаг", BtnIcon::Repeat);
+  retry_->Hide();
+  retry_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { if (on_retry_) on_retry_(); });
   auto* list_card = new RoundedCard(panel);
   list_ = new StripedListCtrl(list_card, wxID_ANY, wxLC_REPORT | wxLC_SINGLE_SEL | wxBORDER_NONE);
   list_->AppendColumn(L"#", wxLIST_FORMAT_LEFT, FromDIP(36));
+  list_->AppendColumn(L"Итог связки", wxLIST_FORMAT_LEFT, FromDIP(130));
   list_->AppendColumn(L"Название", wxLIST_FORMAT_LEFT, FromDIP(130));
   list_->AppendColumn(L"Группа", wxLIST_FORMAT_LEFT, FromDIP(90));
   list_->AppendColumn(L"Каталог", wxLIST_FORMAT_LEFT, FromDIP(120));
@@ -124,7 +129,8 @@ BundleStepsWindow::BundleStepsWindow(wxWindow* parent, Config& config,
   auto* top = new wxBoxSizer(wxHORIZONTAL);
   top->Add(hint_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
   top->Add(run_bundle_btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
-  top->Add(run, 0, wxALIGN_CENTER_VERTICAL);
+  top->Add(run, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  top->Add(retry_, 0, wxALIGN_CENTER_VERTICAL);
   auto* root = new wxBoxSizer(wxVERTICAL);
   root->Add(accent_bar_, 0, wxEXPAND);
   root->Add(top, 0, wxEXPAND | wxALL, 8);
@@ -191,6 +197,16 @@ void BundleStepsWindow::apply_server_look() {
   Refresh();
 }
 
+void BundleStepsWindow::show_attempt(const BundleAttempt* attempt, std::function<void()> retry) {
+  attempt_ = attempt;
+  on_retry_ = std::move(retry);
+  retry_->Show(attempt_ && attempt_->failed_step >= 0);
+  hint_->SetLabel(attempt_ ? L"Последний автоматический запуск. Ожидающие шаги можно выполнить вручную."
+                          : L"Выберите шаг для ручного запуска.");
+  refresh();
+  Layout();
+}
+
 void BundleStepsWindow::refresh() {
   if (!IsShown()) return;
   std::string keep;
@@ -223,8 +239,12 @@ void BundleStepsWindow::reload(const std::string& keep_command_id) {
   }
   title += " — по шагам";
   SetTitle(wxString::FromUTF8(title));
-  for (const auto& cid : b->command_ids) {
-    if (auto* c = config_.command_by_id(cid)) steps_.push_back(*c);
+  if (attempt_) {
+    steps_ = attempt_->steps;
+  } else {
+    for (const auto& cid : b->command_ids) {
+      if (auto* c = config_.command_by_id(cid)) steps_.push_back(*c);
+    }
   }
   long sel = -1;
   for (std::size_t i = 0; i < steps_.size(); ++i) {
@@ -247,13 +267,18 @@ void BundleStepsWindow::reload(const std::string& keep_command_id) {
       }
     }
     long row = list_->InsertItem(static_cast<long>(i), wxString::FromUTF8(std::to_string(i + 1)));
-    list_->SetItem(row, 1, wxString::FromUTF8(c.name));
-    list_->SetItem(row, 2, wxString::FromUTF8(group_label(c)));
-    list_->SetItem(row, 3, folder_cell(config_, c));
-    list_->SetItem(row, 4, wxString::FromUTF8(preview));
-    list_->SetItem(row, 5, wxString::FromUTF8(comment));
-    list_->SetItem(row, 6, last);
-    list_->SetItem(row, 7, avg);
+    const std::string status = attempt_ && i < attempt_->results.size() ? attempt_->results[i] : "";
+    const auto result = !attempt_ ? wxString(L"—") : status.empty() ? wxString(L"Ожидает") :
+                        status == "running" ? wxString(L"Выполняется") : wxString::FromUTF8(run_result_label(status));
+    list_->SetItem(row, 1, result);
+    if (!status.empty() && status != "running") colour = Theme::run_status(status);
+    list_->SetItem(row, 2, wxString::FromUTF8(c.name));
+    list_->SetItem(row, 3, wxString::FromUTF8(group_label(c)));
+    list_->SetItem(row, 4, folder_cell(config_, c));
+    list_->SetItem(row, 5, wxString::FromUTF8(preview));
+    list_->SetItem(row, 6, wxString::FromUTF8(comment));
+    list_->SetItem(row, 7, last);
+    list_->SetItem(row, 8, avg);
     style_list_row(list_, row, colour);
     if (!keep_command_id.empty() && c.id == keep_command_id) sel = row;
   }
@@ -332,13 +357,14 @@ void BundleStepsWindow::run_bundle() {
 void BundleStepsWindow::run_selected() {
   long i = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
   if (i < 0 || i >= static_cast<long>(steps_.size())) return;
-  if (!on_run_) return;
-  const auto& snap = steps_[static_cast<std::size_t>(i)];
-  if (auto* live = config_.command_by_id(snap.id)) {
-    on_run_(*live);
-  } else {
-    on_run_(snap);
+  if (attempt_ && attempt_->results[static_cast<std::size_t>(i)] == "running") return;
+  if (attempt_ && i == attempt_->failed_step && on_retry_) {
+    on_retry_();
+    return;
   }
+  if (!on_run_) return;
+  const auto step = steps_[static_cast<std::size_t>(i)];
+  on_run_(step);
 }
 
 std::string BundleStepsWindow::group_label(const Command& cmd) const {

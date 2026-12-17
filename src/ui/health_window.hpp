@@ -8,6 +8,7 @@
 #include <wx/scrolwin.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
+#include <wx/timer.h>
 
 #include <atomic>
 #include <functional>
@@ -44,6 +45,8 @@ class HealthWindow : public wxPanel {
   wxScrolledWindow* detail_{};
   wxStaticText* status_{};
   wxStaticText* auto_label_{};
+  wxStaticText* freshness_{};
+  wxTimer freshness_timer_;
 };
 
 }  // namespace fatty

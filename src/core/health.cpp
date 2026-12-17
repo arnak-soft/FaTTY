@@ -1164,6 +1164,15 @@ std::string format_health_when(double unix_ts, double now_unix) {
   return ss.str();
 }
 
+std::string format_health_freshness(const HealthSnapshot& snapshot, double now_unix) {
+  if (snapshot.checked_at <= 0) return "Проверка ещё не выполнялась";
+  const auto when = format_health_when(snapshot.checked_at, now_unix);
+  if (!snapshot.error.empty() || snapshot.level == HealthLevel::Offline || snapshot.level == HealthLevel::Unsupported) {
+    return "Последняя проверка не удалась · " + when;
+  }
+  return "Обновлено: " + when;
+}
+
 std::string format_interval_label(int seconds) {
   seconds = clamp_int(seconds, kHealthIntervalMin, kHealthIntervalMax);
   if (seconds % 86400 == 0) {

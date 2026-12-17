@@ -16,6 +16,8 @@ struct BackupRunResult {
   std::string status;  // ok / error / skipped / warned
   std::string error;
   std::string archive_name;
+  std::string archive_path;
+  bool archive_local = false;
   std::int64_t archive_bytes = 0;
   int deleted_count = 0;
   bool warned = false;

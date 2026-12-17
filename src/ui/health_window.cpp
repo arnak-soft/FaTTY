@@ -418,7 +418,7 @@ class HostCard : public wxPanel {
     }
     gc.SetFont(Theme::ui_small());
     gc.SetTextForeground(Theme::muted());
-    gc.DrawText(wxString::FromUTF8(format_health_when(snap_.checked_at)), FromDIP(14), sz.y - FromDIP(20));
+    gc.DrawText(wxString::FromUTF8(format_health_freshness(snap_)), FromDIP(14), sz.y - FromDIP(20));
     if (!enabled_) {
       gc.DrawText(L"выключен", sz.x - FromDIP(80), FromDIP(10));
     }
@@ -555,6 +555,21 @@ HealthWindow::HealthWindow(wxWindow* parent, HealthMonitor* monitor, Config* con
     if (on_refresh_all_) on_refresh_all_();
   });
   reload();
+  freshness_timer_.SetOwner(this);
+  Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+    if (!IsShownOnScreen()) return;
+    for (auto* tile : list_->GetChildren()) tile->Refresh();
+    const auto* server = config_ ? config_->server_by_id(selected_id_) : nullptr;
+    if (!server || !freshness_) return;
+    const auto st = settings_ ? *settings_ : AppSettings{};
+    auto snapshot = view_snap(monitor_->snapshot(server->id), st, server->health_ignore);
+    if (monitor_->checking_id() == server->id) snapshot.level = HealthLevel::Checking;
+    freshness_->SetLabel(wxString::FromUTF8(server->username + "@" + server->host + ":" +
+                                           std::to_string(server->port) + "  ·  " +
+                                           health_level_label(snapshot.level) + "  ·  " +
+                                           format_health_freshness(snapshot)));
+  }, freshness_timer_.GetId());
+  freshness_timer_.Start(30000);
 }
 
 HealthWindow::~HealthWindow() { alive_->store(false); }
@@ -638,6 +653,7 @@ void HealthWindow::rebuild_cards() {
 
 void HealthWindow::show_detail() {
   if (!detail_ || !config_) return;
+  freshness_ = nullptr;
   detail_->DestroyChildren();
   auto* root = new wxBoxSizer(wxVERTICAL);
   auto* s = config_->server_by_id(selected_id_);
@@ -660,10 +676,10 @@ void HealthWindow::show_detail() {
 
   auto* title = new wxStaticText(detail_, wxID_ANY, wxString::FromUTF8(s->name));
   title->SetName(L"title");
-  auto* sub = new wxStaticText(
-      detail_, wxID_ANY,
-      wxString::FromUTF8(s->username + "@" + s->host + ":" + std::to_string(s->port) + "  •  " +
-                         health_level_label(snap.level) + "  •  " + format_health_when(snap.checked_at)));
+  auto* sub = freshness_ = new wxStaticText(detail_, wxID_ANY, L"", wxDefaultPosition,
+      wxDefaultSize, wxST_ELLIPSIZE_END);
+  sub->SetLabel(wxString::FromUTF8(s->username + "@" + s->host + ":" + std::to_string(s->port) + "  ·  " +
+                                  health_level_label(snap.level) + "  ·  " + format_health_freshness(snap)));
   sub->SetName(tone_name(snap.level));
   const auto th = thresholds_of(st);
   const auto why = health_alert_summary(snap, th, 6, s->health_ignore);
@@ -677,7 +693,7 @@ void HealthWindow::show_detail() {
     wxString cap = wxString::FromUTF8(format_pct(snap.cpu_pct));
     cpu->set(snap.cpu_pct, cap, bar_level(snap.cpu_pct, st.health_cpu_warn, st.health_cpu_crit));
     root->Add(title, 0, wxLEFT | wxRIGHT | wxTOP, 12);
-    root->Add(sub, 0, wxLEFT | wxRIGHT | (why_line ? wxTOP : wxBOTTOM), why_line ? 4 : 12);
+    root->Add(sub, 0, wxEXPAND | wxLEFT | wxRIGHT | (why_line ? wxTOP : wxBOTTOM), why_line ? 4 : 12);
     if (why_line) root->Add(why_line, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
     root->Add(cpu, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
     auto* iowait = new MetricBar(detail_, L"iowait", 52);
@@ -690,7 +706,7 @@ void HealthWindow::show_detail() {
     root->Add(steal, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
   } else {
     root->Add(title, 0, wxLEFT | wxRIGHT | wxTOP, 12);
-    root->Add(sub, 0, wxLEFT | wxRIGHT | (why_line ? wxTOP : wxBOTTOM), why_line ? 4 : 12);
+    root->Add(sub, 0, wxEXPAND | wxLEFT | wxRIGHT | (why_line ? wxTOP : wxBOTTOM), why_line ? 4 : 12);
     if (why_line) root->Add(why_line, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
   }
   if (st.health_show_ram) {

@@ -65,6 +65,7 @@ BackupJob BackupJob::duplicate(const std::string& new_name) const {
   j.last_run_unix = 0;
   j.last_status.clear();
   j.last_error.clear();
+  j.last_success_unix = 0;
   j.last_archive_name.clear();
   j.last_archive_bytes = 0;
   j.db_password_blob.clear();

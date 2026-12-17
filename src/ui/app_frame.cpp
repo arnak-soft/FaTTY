@@ -643,6 +643,15 @@ void AppFrame::build_ui() {
   ot->Add(clear, 0, wxALIGN_CENTER_VERTICAL);
   auto* os = new wxBoxSizer(wxVERTICAL);
   os->Add(ot, 0, wxEXPAND | wxALL, pad);
+  auto* context_row = new wxBoxSizer(wxHORIZONTAL);
+  output_context_ = new wxStaticText(outp, wxID_ANY, L"Нет вывода команд", wxDefaultPosition, wxDefaultSize,
+                                     wxST_ELLIPSIZE_END);
+  output_details_ = make_button(outp, L"Подробности", BtnIcon::List);
+  output_details_->Disable();
+  output_details_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { show_journal(output_entry_.id); });
+  context_row->Add(output_context_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
+  context_row->Add(output_details_, 0, wxALIGN_CENTER_VERTICAL);
+  os->Add(context_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pad);
   os->Add(out_card, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pad);
   outp->SetSizer(os);
 
@@ -671,6 +680,19 @@ void AppFrame::build_ui() {
   st->Add(shell_status_, 1, wxALIGN_CENTER_VERTICAL);
   auto* ss = new wxBoxSizer(wxVERTICAL);
   ss->Add(st, 0, wxEXPAND | wxALL, pad);
+  auto* shell_context_row = new wxBoxSizer(wxHORIZONTAL);
+  shell_context_ = new wxStaticText(shellp, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+  shell_details_ = make_button(shellp, L"Подробности", BtnIcon::List);
+  shell_details_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    if (auto it = shell_output_entries_.find(shell_active_id_); it != shell_output_entries_.end()) {
+      show_journal(it->second.id);
+    }
+  });
+  shell_context_row->Add(shell_context_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
+  shell_context_row->Add(shell_details_, 0, wxALIGN_CENTER_VERTICAL);
+  ss->Add(shell_context_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pad);
+  shell_context_->Hide();
+  shell_details_->Hide();
   ss->Add(shell_card, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pad);
   shellp->SetSizer(ss);
 
@@ -947,7 +969,11 @@ void AppFrame::build_ui() {
     update_cwd_label();
     status_->SetLabel(L"Рабочий каталог сброшен в домашний");
   });
-  clear->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { output_->Clear(); });
+  clear->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    output_->Clear();
+    output_entry_ = {};
+    refresh_output_context(false);
+  });
   jbtn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { show_journal(); });
 
   auto edit_bundle = [this](bool is_new) {
@@ -1011,7 +1037,7 @@ void AppFrame::build_ui() {
   });
 }
 
-void AppFrame::show_journal() {
+void AppFrame::show_journal(const std::string& entry_id) {
   if (!journal_window_) {
     journal_window_ = new JournalWindow(this, journal_, [this](const JournalEntry& e) {
       if (e.kind == "health") {
@@ -1034,18 +1060,51 @@ void AppFrame::show_journal() {
         start_bundle(e.command_id);
         return;
       }
-      if (auto* c = config_.command_by_id(e.command_id)) {
-        if (!confirm_saved_run(this, *c, *s, &e.command)) return;
-        run_command(*s, e.command, e.timeout_sec, e.login_shell, e.title.empty() ? "журнал" : e.title, e.command_id,
-                    e.kind, {}, command_run_working_dir(config_, *c), c->cd_before_run);
-        return;
+      const auto* live = config_.command_by_id(e.command_id);
+      const auto target = *s;
+      Command command;
+      command.id = e.command_id;
+      command.name = e.title.empty() ? "Команда из журнала" : e.title;
+      command.command = e.command;
+      command.timeout_sec = e.timeout_sec;
+      command.login_shell = e.login_shell;
+      command.remote_shell = e.remote_shell;
+      command.cd_before_run = true;
+      auto directory = e.start_cwd && !e.start_cwd->empty() ? *e.start_cwd : "~";
+      bool use_current = false;
+      if (live && live->server_id == e.server_id) {
+        const auto candidate = *live;
+        const auto candidate_dir = command_run_working_dir(config_, candidate);
+        const bool changed = candidate.command != e.command || candidate.login_shell != e.login_shell ||
+                             candidate.timeout_sec != e.timeout_sec ||
+                             (!e.remote_shell.empty() && effective_remote_shell(target, candidate) != e.remote_shell) ||
+                             (candidate.cd_before_run && e.start_cwd && candidate_dir != *e.start_cwd);
+        if (changed) {
+          const wxArrayString choices{L"Версия из журнала", L"Текущая сохранённая команда"};
+          wxSingleChoiceDialog choose(this, L"Текст или параметры запуска изменились. Какую версию показать перед запуском?",
+                                      L"Повтор запуска", choices);
+          choose.SetSelection(0);
+          if (choose.ShowModal() != wxID_OK) return;
+          use_current = choose.GetSelection() == 1;
+          if (use_current) {
+            command = candidate;
+            directory = command.cd_before_run ? candidate_dir : std::string{};
+          }
+        }
       }
-      const bool production = s->environment == ServerEnvironment::Production;
-      if ((config_.settings.confirm_before_run || production) &&
-          !ask_confirm(this, L"Запуск", L"Повторить команду из журнала?\nVPS: " + server_target(*s),
-                       L"Запустить", !production, BtnIcon::Play, wxString::FromUTF8(e.command))) return;
-      run_command(*s, e.command, e.timeout_sec, e.login_shell, e.title.empty() ? "журнал" : e.title, e.command_id,
-                  e.kind);
+      wxString message = L"VPS: " + server_target(target);
+      if (!e.host.empty() && e.target() != std::string(server_address(target).utf8_string())) {
+        message += L"\nВ исходной записи: " + wxString::FromUTF8(e.target());
+      }
+      message += use_current ? L"\nВерсия: сохранённая команда" : L"\nВерсия: из журнала";
+      message += L"\nКаталог: " + (directory.empty() ? wxString(L"текущий на VPS") : wxString::FromUTF8(directory));
+      if (!e.start_cwd && !use_current) message += L" (в старой записи каталог запуска не сохранён)";
+      if (!ask_confirm(this, L"Повтор запуска", message, L"Запустить", false,
+                       BtnIcon::Play, wxString::FromUTF8(command.command))) return;
+      run_command(target, command.command, command.timeout_sec, command.login_shell, command.name, command.id,
+                  e.kind, {}, directory, command.cd_before_run, use_current ? effective_remote_shell(target, command)
+                                                                            : (command.remote_shell.empty()
+                                                                                   ? target.remote_shell : command.remote_shell));
     }, &config_.settings, [this] { persist(); });
     journal_window_->Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& ev) {
       journal_window_ = nullptr;
@@ -1054,6 +1113,7 @@ void AppFrame::show_journal() {
   }
   journal_window_->Show();
   journal_window_->Raise();
+  journal_window_->focus_entry(entry_id);
 }
 
 void AppFrame::init_backup_monitor() {
@@ -2339,6 +2399,30 @@ void AppFrame::refresh_bundles() {
   }
 }
 
+void AppFrame::refresh_output_context(bool shell) {
+  auto* label = shell ? shell_context_ : output_context_;
+  auto* details = shell ? shell_details_ : output_details_;
+  if (!label || !details) return;
+  const JournalEntry* entry = &output_entry_;
+  if (shell) {
+    auto it = shell_output_entries_.find(shell_active_id_);
+    entry = it == shell_output_entries_.end() ? nullptr : &it->second;
+    label->Show(entry != nullptr);
+    details->Show(entry != nullptr);
+  }
+  if (!entry || entry->id.empty()) {
+    label->SetLabel(L"Нет вывода команд");
+    details->Disable();
+  } else {
+    auto caption = entry->server_name + " · " + entry->title + " · " + entry->started_display();
+    if (!entry->finished_at.empty()) caption += "   |   " + run_result_detail(*entry);
+    label->SetLabel(wxString::FromUTF8(caption));
+    label->SetToolTip(wxString::FromUTF8(caption));
+    details->Enable(!entry->finished_at.empty());
+  }
+  label->GetParent()->Layout();
+}
+
 void AppFrame::append_output(const std::string& text, const wxColour* colour) {
   if (!vsplit_->IsSplit() && !console_unread_ && !text.empty()) {
     console_unread_ = true;
@@ -2356,6 +2440,11 @@ void AppFrame::append_output(const std::string& text, const wxColour* colour) {
       });
     }
     if (!term) return;
+    if (!active_output_entry_.id.empty() && active_output_entry_.server_id == id &&
+        shell_output_entries_[id].id != active_output_entry_.id) {
+      shell_output_entries_[id] = active_output_entry_;
+      if (id == shell_active_id_) refresh_output_context(true);
+    }
     std::string chunk = text;
     if (colour) {
       std::string open;
@@ -2369,6 +2458,10 @@ void AppFrame::append_output(const std::string& text, const wxColour* colour) {
     }
     term->feed(chunk);
     return;
+  }
+  if (!active_output_entry_.id.empty() && output_entry_.id != active_output_entry_.id) {
+    output_entry_ = active_output_entry_;
+    refresh_output_context(false);
   }
   output_->SetDefaultStyle(wxTextAttr(colour ? *colour : Theme::text()));
   output_->AppendText(wxString::FromUTF8(text));
@@ -2457,6 +2550,7 @@ bool AppFrame::shell_takes_automation(const std::string& server_id) const {
 }
 
 void AppFrame::update_shell_ui() {
+  refresh_output_context(true);
   auto* sh = active_shell();
   const bool on = sh && sh->running();
   if (shell_connect_btn_) shell_connect_btn_->Enable(!on && selected_server() != nullptr);
@@ -2626,6 +2720,19 @@ void AppFrame::init_run_controllers() {
   rh.append_output = [this](const std::string& text, const wxColour* colour) { append_output(text, colour); };
   rh.set_busy = [this](bool v) { set_busy(v); };
   rh.queue_changed = [this] { update_queue_button(); };
+  rh.output_context = [this](const JournalEntry& entry, bool finished) {
+    active_output_entry_ = entry;
+    if (!finished) return;
+    if (output_entry_.id == entry.id) {
+      output_entry_ = entry;
+      refresh_output_context(false);
+    }
+    auto it = shell_output_entries_.find(entry.server_id);
+    if (it != shell_output_entries_.end() && it->second.id == entry.id) {
+      it->second = entry;
+      if (entry.server_id == shell_active_id_) refresh_output_context(true);
+    }
+  };
   rh.update_cwd_label = [this] { update_cwd_label(); };
   rh.set_status = [this](const std::string& text) {
     status_->SetLabel(wxString::FromUTF8(text));
@@ -2667,6 +2774,24 @@ void AppFrame::init_run_controllers() {
     else if (reason != "готово") status = "error";
     const std::string label = name.empty() ? "Связка" : ("Связка «" + name + "»");
     maybe_notify_run_finished(label, reason, status);
+  };
+  bh.on_begin = [this](const std::string& id, const std::string& server_id, const std::vector<Command>& commands) {
+    auto& attempt = bundle_attempts_[id];
+    attempt = {server_id, commands, std::vector<std::string>(commands.size()), {}, -1};
+    if (auto win = bundle_steps_windows_.find(id); win != bundle_steps_windows_.end()) {
+      win->second->show_attempt(&attempt, [this, id] { retry_bundle_step(id); });
+    }
+  };
+  bh.on_step = [this](const std::string& id, int step, const std::string& result) {
+    auto& attempt = bundle_attempts_.at(id);
+    attempt.results[static_cast<std::size_t>(step)] = result;
+    if (result != "ok" && result != "running" && result != "cancelled") {
+      attempt.failed_step = step;
+      attempt.failed_run = active_output_entry_;
+    }
+    if (auto win = bundle_steps_windows_.find(id); win != bundle_steps_windows_.end()) {
+      win->second->show_attempt(&attempt, [this, id] { retry_bundle_step(id); });
+    }
   };
   bh.journal = journal_;
   bundle_run_ = std::make_unique<BundleController>(std::move(bh));
@@ -3007,8 +3132,7 @@ void AppFrame::open_bundle_steps() {
   auto* win = new BundleStepsWindow(
       this, config_, &command_stats_,
       [this, bundle_id](const Command& cmd) {
-        auto* live = config_.command_by_id(cmd.id);
-        const Command* c = live ? live : &cmd;
+        const Command* c = &cmd;
         auto* srv = config_.server_by_id(c->server_id);
         auto wit = bundle_steps_windows_.find(bundle_id);
         BundleStepsWindow* steps = (wit != bundle_steps_windows_.end()) ? wit->second : nullptr;
@@ -3035,8 +3159,59 @@ void AppFrame::open_bundle_steps() {
     ev.Skip();
   });
   win->show_bundle(bundle_id);
+  if (auto attempt = bundle_attempts_.find(bundle_id); attempt != bundle_attempts_.end()) {
+    win->show_attempt(&attempt->second, [this, bundle_id] { retry_bundle_step(bundle_id); });
+  }
   win->Show();
   win->Raise();
+}
+
+void AppFrame::retry_bundle_step(const std::string& id) {
+  auto it = bundle_attempts_.find(id);
+  if (it == bundle_attempts_.end() || it->second.failed_step < 0) return;
+  if (busy_ || runs_->has_queue()) {
+    wxMessageBox(L"Дождитесь завершения текущих запусков.", L"Повтор шага", wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  auto& attempt = it->second;
+  const auto* server = config_.server_by_id(attempt.server_id);
+  if (!server) {
+    wxMessageBox(L"VPS этого запуска больше нет в списке.", L"Повтор шага", wxOK | wxICON_WARNING, this);
+    return;
+  }
+  const int step = attempt.failed_step;
+  const auto entry = attempt.failed_run;
+  const auto target = *server;
+  const auto directory = entry.start_cwd && !entry.start_cwd->empty() ? *entry.start_cwd : "~";
+  wxWindow* parent = this;
+  if (auto win = bundle_steps_windows_.find(id); win != bundle_steps_windows_.end()) parent = win->second;
+  const auto message = wxString::Format(L"Шаг %d · %s\nVPS: %s\nКаталог: %s", step + 1,
+                                        wxString::FromUTF8(entry.title), server_target(target),
+                                        wxString::FromUTF8(directory));
+  if (!ask_confirm(parent, L"Повторить упавший шаг", message, L"Повторить шаг", false,
+                   BtnIcon::Repeat, wxString::FromUTF8(entry.command))) return;
+  if (busy_ || runs_->has_queue() || attempt.failed_step != step || attempt.failed_run.id != entry.id) return;
+  attempt.results[static_cast<std::size_t>(step)] = "running";
+  attempt.failed_step = -1;
+  if (auto win = bundle_steps_windows_.find(id); win != bundle_steps_windows_.end()) {
+    win->second->show_attempt(&attempt, [this, id] { retry_bundle_step(id); });
+  }
+  set_busy(true);
+  run_command(target, entry.command, entry.timeout_sec, entry.login_shell, entry.title, entry.command_id,
+              "command", [this, id, step](int, std::string status) {
+    auto& current = bundle_attempts_.at(id);
+    current.results[static_cast<std::size_t>(step)] = status;
+    if (status != "ok") {
+      current.failed_step = step;
+      current.failed_run = active_output_entry_;
+    }
+    if (auto win = bundle_steps_windows_.find(id); win != bundle_steps_windows_.end()) {
+      win->second->show_attempt(&current, [this, id] { retry_bundle_step(id); });
+    }
+    status_->SetLabel(wxString::FromUTF8(run_result_detail(active_output_entry_) + " · " +
+                                        active_output_entry_.server_name + " · " + active_output_entry_.title));
+    runs_->pump_run_queue();
+  }, directory, true, entry.remote_shell);
 }
 
 void AppFrame::start_bundle(const std::string& bundle_id_override) {

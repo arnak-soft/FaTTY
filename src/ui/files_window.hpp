@@ -31,6 +31,7 @@ class FilesWindow : public wxPanel {
  private:
   void connect();
   void refresh();
+  void render_files();
   void go_up();
   void download_selected();
   void open_selected_for_edit();
@@ -39,6 +40,9 @@ class FilesWindow : public wxPanel {
   void upload();
   void upload_file(const std::filesystem::path& local, const std::string& name, bool replace);
   void update_progress(long long sent, long long total);
+  void begin_transfer(const wxString& direction, const std::string& name);
+  void show_error(const std::string& error, bool disconnected);
+  void update_connection_controls();
   void show_list_context_menu(long row);
   void set_busy(bool busy);
   RemoteEntry* selected_file_entry();
@@ -51,6 +55,10 @@ class FilesWindow : public wxPanel {
   wxListCtrl* list_{};
   wxGauge* gauge_{};
   wxStaticText* status_{};
+  wxStaticText* connection_{};
+  RoundButton* reconnect_{};
+  bool connected_ = false;
+  wxString transfer_caption_;
   RoundButton* stop_btn_{};
   std::vector<wxWindow*> busy_disable_;
   std::atomic<bool> busy_{false};

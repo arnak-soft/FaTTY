@@ -29,6 +29,10 @@ void test_backup_journal() {
   e.kind_label = "Папки";
   e.dest_label = "Этот компьютер";
   e.status = "ok";
+  e.archive_name = "copy.tar.gz";
+  e.archive_path = "D:/Копии/copy.tar.gz";
+  e.archive_local = true;
+  e.archive_bytes = 1234;
   e.manual = true;
   e.log = "line1\nline2\n";
   e.started_at = "2026-11-13T12:21:47";
@@ -41,6 +45,8 @@ void test_backup_journal() {
   expect(loaded[0].job_name == "Резерв: test", "job name kept");
   expect(loaded[0].started_display() == "2026-11-13 12:21:47", "started display");
   expect(loaded[0].status_display() == "OK", "status display");
+  expect(loaded[0].archive_path == e.archive_path && loaded[0].archive_local, "backup archive location roundtrip");
+  expect(loaded[0].as_text().find(e.archive_path) != std::string::npos, "archive path in exported details");
   expect(loaded[0].as_text().find("line1") != std::string::npos, "log in as_text");
 
   const auto id = loaded[0].id;

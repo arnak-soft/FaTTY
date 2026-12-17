@@ -64,12 +64,18 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
   list_sz->Add(list_, 1, wxEXPAND);
   list_card->SetSizer(list_sz);
   gauge_ = new wxGauge(this, wxID_ANY, 100);
-  status_ = new wxStaticText(this, wxID_ANY, L"Подключение…");
+  status_ = new wxStaticText(this, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
   status_->SetName(L"muted");
   auto* top = new wxBoxSizer(wxHORIZONTAL);
   top->Add(path_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
   path_->SetMinSize(wxSize(-1, up->GetBestSize().GetHeight()));
   top->Add(up, 0, wxALIGN_CENTER_VERTICAL);
+  auto* connection_row = new wxBoxSizer(wxHORIZONTAL);
+  connection_ = new wxStaticText(this, wxID_ANY, L"Подключение…", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+  reconnect_ = make_button(this, L"Подключиться снова", BtnIcon::Refresh);
+  reconnect_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { connect(); });
+  connection_row->Add(connection_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  connection_row->Add(reconnect_, 0, wxALIGN_CENTER_VERTICAL);
   auto* acts = new wxWrapSizer(wxHORIZONTAL);
   acts->Add(mkdir, 0, wxRIGHT | wxBOTTOM, 8);
   acts->Add(upload_btn, 0, wxRIGHT | wxBOTTOM, 8);
@@ -77,6 +83,7 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
   acts->Add(del, 0, wxRIGHT | wxBOTTOM, 8);
   acts->Add(stop, 0, wxBOTTOM, 8);
   auto* root = new wxBoxSizer(wxVERTICAL);
+  root->Add(connection_row, 0, wxEXPAND | wxALL, 8);
   root->Add(top, 0, wxEXPAND | wxALL, 8);
   root->Add(acts, 0, wxEXPAND | wxLEFT | wxRIGHT, 8);
   root->Add(list_card, 1, wxEXPAND | wxALL, 8);
@@ -86,16 +93,16 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
   apply_dark(this);
   up->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { go_up(); });
   path_->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent&) {
-    if (busy_) return;
+    if (busy_ || !connected_) return;
     try {
       session_->enter(std::string(path_->GetValue().utf8_string()));
       refresh();
     } catch (const std::exception& exc) {
-      wxMessageBox(wxString::FromUTF8(exc.what()), L"Файлы", wxOK | wxICON_ERROR, this);
+      show_error(exc.what(), session_->connection_lost());
     }
   });
   list_->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent& e) {
-    if (busy_) return;
+    if (busy_ || !connected_) return;
     long i = e.GetIndex();
     if (i == 0) {
       go_up();
@@ -107,7 +114,7 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
         session_->enter(ent.path);
         refresh();
       } catch (const std::exception& exc) {
-        wxMessageBox(wxString::FromUTF8(exc.what()), L"Файлы", wxOK | wxICON_ERROR, this);
+        show_error(exc.what(), session_->connection_lost());
       }
     } else {
       // Двойной клик / Enter — только скачать; правка только из ПКМ.
@@ -115,7 +122,7 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
     }
   });
   list_->Bind(wxEVT_LIST_ITEM_RIGHT_CLICK, [this](wxListEvent& e) {
-    if (busy_) return;
+    if (busy_ || !connected_) return;
     show_list_context_menu(e.GetIndex());
   });
   mkdir->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
@@ -125,7 +132,7 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
       session_->mkdir(std::string(dlg.GetValue().utf8_string()));
       refresh();
     } catch (const std::exception& exc) {
-      wxMessageBox(wxString::FromUTF8(exc.what()), L"Файлы", wxOK | wxICON_ERROR, this);
+      show_error(exc.what(), session_->connection_lost());
     }
   });
   upload_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { upload(); });
@@ -141,10 +148,11 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
       session_->remove(ent);
       refresh();
     } catch (const std::exception& exc) {
-      wxMessageBox(wxString::FromUTF8(exc.what()), L"Файлы", wxOK | wxICON_ERROR, this);
+      show_error(exc.what(), session_->connection_lost());
     }
   });
   stop->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { session_->cancel_transfer(); });
+  update_connection_controls();
   CallAfter([this] { connect(); });
 }
 
@@ -155,35 +163,64 @@ FilesWindow::~FilesWindow() {
 
 void FilesWindow::set_busy(bool busy) {
   busy_ = busy;
-  for (wxWindow* w : busy_disable_) {
-    if (w) w->Enable(!busy);
+  update_connection_controls();
+}
+
+void FilesWindow::update_connection_controls() {
+  const bool ready = connected_ && !busy_;
+  for (auto* control : busy_disable_) control->Enable(ready);
+  list_->Enable(ready);
+  stop_btn_->Enable(connected_ && busy_);
+  reconnect_->Show(!connected_ && !busy_);
+  Layout();
+}
+
+void FilesWindow::show_error(const std::string& error, bool disconnected) {
+  const auto text = wxString::FromUTF8(error);
+  if (disconnected) {
+    connected_ = false;
+    connection_->SetLabel(L"Связь потеряна");
+    update_connection_controls();
   }
-  if (stop_btn_) stop_btn_->Enable(busy);
+  status_->SetLabel(text);
+  status_->SetToolTip(text);
 }
 
 void FilesWindow::connect() {
+  if (busy_) return;
+  connected_ = false;
   set_busy(true);
-  status_->SetLabel(L"Подключение…");
+  connection_->SetLabel(L"Подключение…");
+  status_->SetLabel(L"");
   auto alive = alive_;
+  auto previous = std::move(session_);
+  session_ = std::make_shared<SFTPSession>();
   auto session = session_;
   auto server = server_;
   auto start = start_path_;
-  std::thread([this, alive, session, server, start] {
-    std::string err;
+  std::thread([this, alive, previous = std::move(previous), session, server, start]() mutable {
+    previous.reset();
+    std::string error;
+    std::vector<RemoteEntry> files;
     try {
       session->connect(server, start);
+      files = session->listdir();
     } catch (const std::exception& exc) {
-      err = exc.what();
+      error = exc.what();
     }
-    wxTheApp->CallAfter([this, alive, err] {
+    if (!alive->load()) return;
+    wxTheApp->CallAfter([this, alive, error, files = std::move(files)]() mutable {
       if (!alive->load()) return;
+      connected_ = error.empty();
       set_busy(false);
-      if (err.empty()) {
-        refresh();
-        status_->SetLabel(L"Готово");
+      if (connected_) {
+        connection_->SetLabel(L"Подключено");
+        entries_ = std::move(files);
+        render_files();
       } else {
-        status_->SetLabel(wxString::FromUTF8(err));
-        wxMessageBox(wxString::FromUTF8(err), L"Файлы", wxOK | wxICON_ERROR, this);
+        connection_->SetLabel(L"Не удалось подключиться");
+        status_->SetLabel(wxString::FromUTF8(error));
+        status_->SetToolTip(wxString::FromUTF8(error));
       }
     });
   }).detach();
@@ -191,7 +228,12 @@ void FilesWindow::connect() {
 
 void FilesWindow::refresh() {
   entries_ = session_->listdir();
-  path_->SetValue(wxString::FromUTF8(session_->remote_cwd));
+  render_files();
+}
+
+void FilesWindow::render_files() {
+  start_path_ = session_->remote_cwd;
+  path_->ChangeValue(wxString::FromUTF8(start_path_));
   list_->DeleteAllItems();
   long row = list_->InsertItem(0, L"..");
   list_->SetItem(row, 1, L"папка");
@@ -204,12 +246,12 @@ void FilesWindow::refresh() {
 }
 
 void FilesWindow::go_up() {
-  if (busy_) return;
+  if (busy_ || !connected_) return;
   try {
     session_->go_up();
     refresh();
   } catch (const std::exception& exc) {
-    wxMessageBox(wxString::FromUTF8(exc.what()), L"Файлы", wxOK | wxICON_ERROR, this);
+    show_error(exc.what(), session_->connection_lost());
   }
 }
 
@@ -222,7 +264,7 @@ RemoteEntry* FilesWindow::selected_file_entry() {
 }
 
 void FilesWindow::show_list_context_menu(long row) {
-  if (row < 0 || row >= list_->GetItemCount()) return;
+  if (!connected_ || busy_ || row < 0 || row >= list_->GetItemCount()) return;
   list_->SetItemState(row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
                       wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
   if (row == 0) return;
@@ -251,14 +293,14 @@ void FilesWindow::show_list_context_menu(long row) {
       session_->remove(*ent_ptr);
       refresh();
     } catch (const std::exception& exc) {
-      wxMessageBox(wxString::FromUTF8(exc.what()), L"Файлы", wxOK | wxICON_ERROR, this);
+      show_error(exc.what(), session_->connection_lost());
     }
   }, 3);
   show_themed_menu(this, &menu);
 }
 
 void FilesWindow::open_selected_for_edit() {
-  if (busy_) return;
+  if (busy_ || !connected_) return;
   auto* ent = selected_file_entry();
   if (!ent) return;
   if (ent->is_link) {
@@ -272,10 +314,7 @@ void FilesWindow::open_selected_for_edit() {
                  L"Файлы", wxOK | wxICON_INFORMATION, this);
     return;
   }
-  set_busy(true);
-  session_->prepare_transfer();
-  gauge_->SetValue(0);
-  status_->SetLabel(L"Чтение…");
+  begin_transfer(L"Чтение с VPS", ent->name);
   auto alive = alive_;
   auto session = session_;
   const auto name = ent->name;
@@ -294,13 +333,16 @@ void FilesWindow::open_selected_for_edit() {
     } catch (const std::exception& exc) {
       err = exc.what();
     }
-    wxTheApp->CallAfter([this, alive, err, bytes = std::move(bytes), name, mtime]() mutable {
+    const bool lost = !err.empty() && session->connection_lost();
+    if (!alive->load()) return;
+    wxTheApp->CallAfter([this, alive, err, lost, bytes = std::move(bytes), name, mtime]() mutable {
       if (!alive->load()) return;
       set_busy(false);
       if (!err.empty()) {
-        wxMessageBox(wxString::FromUTF8(err), L"Файлы", wxOK | wxICON_ERROR, this);
+        show_error(err, lost);
         return;
       }
+      status_->SetLabel(L"Прочитан · " + wxString::FromUTF8(name));
       const auto decoded = decode_remote_text(bytes.data);
       if (!decoded.ok) {
         wxMessageBox(wxString::FromUTF8(decoded.error), L"Файлы", wxOK | wxICON_WARNING, this);
@@ -318,18 +360,30 @@ void FilesWindow::open_selected_for_edit() {
 
 void FilesWindow::save_edited_file(FileEditorDialog& editor, const std::string& name, std::string payload,
                                   long long expected_mtime, bool force) {
-  set_busy(true);
-  session_->prepare_transfer();
-  gauge_->SetValue(0);
-  status_->SetLabel(L"Сохранение…");
+  const bool reconnect = !connected_;
+  std::shared_ptr<SFTPSession> previous;
+  if (reconnect) {
+    previous = std::move(session_);
+    session_ = std::make_shared<SFTPSession>();
+    connection_->SetLabel(L"Подключение…");
+  }
+  begin_transfer(L"Сохранение на VPS", name);
   auto alive = alive_;
   auto session = session_;
   auto dialog = std::make_shared<wxWeakRef<FileEditorDialog>>(&editor);
   const long long expect = force ? -1 : expected_mtime;
-  std::thread([this, alive, session, dialog, name, payload = std::move(payload), expect] {
+  std::thread([this, alive, session, dialog, name, payload = std::move(payload), expect, reconnect,
+               previous = std::move(previous), server = server_, start = start_path_]() mutable {
+    previous.reset();
+    bool established = !reconnect;
     std::string error;
     bool conflict = false;
     try {
+      if (reconnect) {
+        session->connect(server, start);
+        if (session->remote_cwd != start) throw SFTPError("Не удалось вернуться в исходный каталог файла");
+        established = true;
+      }
       session->write_file(name, payload, expect, [this, alive](long long sent, long long total) {
         wxTheApp->CallAfter([this, alive, sent, total] {
           if (alive->load()) update_progress(sent, total);
@@ -341,15 +395,21 @@ void FilesWindow::save_edited_file(FileEditorDialog& editor, const std::string& 
     } catch (const std::exception& exc) {
       error = exc.what();
     }
-    wxTheApp->CallAfter([this, alive, dialog, error, conflict] {
+    established = established && (error.empty() || !session->connection_lost());
+    if (!alive->load()) return;
+    wxTheApp->CallAfter([this, alive, dialog, error, conflict, established] {
       if (!alive->load()) return;
       set_busy(false);
-      status_->SetLabel(error.empty() ? L"Сохранено" : L"Файл не сохранён");
+      connected_ = established;
+      connection_->SetLabel(established ? L"Подключено" : L"Связь потеряна");
+      update_connection_controls();
+      if (!error.empty()) show_error(error, !established);
+      else status_->SetLabel(L"Сохранено");
       if (error.empty()) {
         try {
           refresh();
         } catch (const std::exception& exc) {
-          status_->SetLabel(L"Сохранено. Список не обновлён: " + wxString::FromUTF8(exc.what()));
+          show_error(std::string("Сохранено. Список не обновлён: ") + exc.what(), session_->connection_lost());
         }
       }
       if (auto* editor = dialog->get()) editor->save_finished(error, conflict);
@@ -357,23 +417,33 @@ void FilesWindow::save_edited_file(FileEditorDialog& editor, const std::string& 
   }).detach();
 }
 
+void FilesWindow::begin_transfer(const wxString& direction, const std::string& name) {
+  session_->prepare_transfer();
+  gauge_->SetValue(0);
+  transfer_caption_ = direction + L" · " + wxString::FromUTF8(name);
+  status_->SetLabel(transfer_caption_);
+  status_->SetToolTip(transfer_caption_);
+  set_busy(true);
+}
+
 void FilesWindow::update_progress(long long sent, long long total) {
+  auto progress = transfer_caption_ + L" · " + wxString::FromUTF8(format_size(sent));
+  if (total > 0) progress += L" из " + wxString::FromUTF8(format_size(total));
+  status_->SetLabel(progress);
+  status_->SetToolTip(progress);
   gauge_->SetValue(total > 0 ? static_cast<int>(100.0 * std::clamp(
       static_cast<double>(sent) / static_cast<double>(total), 0.0, 1.0)) : 0);
 }
 
 void FilesWindow::download_selected() {
-  if (busy_) return;
+  if (busy_ || !connected_) return;
   auto* ent_ptr = selected_file_entry();
   if (!ent_ptr) return;
   auto& ent = *ent_ptr;
   wxFileDialog dlg(this, L"Сохранить как", L"", wxString::FromUTF8(ent.name), L"All|*.*", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
   if (dlg.ShowModal() != wxID_OK) return;
   auto dest = std::filesystem::path(dlg.GetPath().ToStdWstring());
-  set_busy(true);
-  session_->prepare_transfer();
-  gauge_->SetValue(0);
-  status_->SetLabel(L"Скачивание…");
+  begin_transfer(L"Скачивание с VPS", ent.name);
   auto alive = alive_;
   auto session = session_;
   std::thread([this, alive, session, name = ent.name, size = ent.size, dest] {
@@ -388,17 +458,19 @@ void FilesWindow::download_selected() {
     } catch (const std::exception& exc) {
       err = exc.what();
     }
-    wxTheApp->CallAfter([this, alive, err] {
+    const bool lost = !err.empty() && session->connection_lost();
+    if (!alive->load()) return;
+    wxTheApp->CallAfter([this, alive, err, lost, name] {
       if (!alive->load()) return;
       set_busy(false);
-      if (err.empty()) status_->SetLabel(L"Скачано");
-      else wxMessageBox(wxString::FromUTF8(err), L"Файлы", wxOK | wxICON_ERROR, this);
+      if (err.empty()) status_->SetLabel(L"Скачано · " + wxString::FromUTF8(name));
+      else show_error(err, lost);
     });
   }).detach();
 }
 
 void FilesWindow::upload() {
-  if (busy_) return;
+  if (busy_ || !connected_) return;
   wxFileDialog dlg(this, L"Загрузить", L"", L"", L"All|*.*", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
   if (dlg.ShowModal() != wxID_OK) return;
   auto local = std::filesystem::path(dlg.GetPath().ToStdWstring());
@@ -407,10 +479,7 @@ void FilesWindow::upload() {
 }
 
 void FilesWindow::upload_file(const std::filesystem::path& local, const std::string& name, bool replace) {
-  set_busy(true);
-  session_->prepare_transfer();
-  gauge_->SetValue(0);
-  status_->SetLabel(L"Загрузка…");
+  begin_transfer(L"Загрузка на VPS", name);
   auto alive = alive_;
   auto session = session_;
   std::thread([this, alive, session, local, name, replace] {
@@ -427,7 +496,9 @@ void FilesWindow::upload_file(const std::filesystem::path& local, const std::str
     } catch (const std::exception& exc) {
       error = exc.what();
     }
-    wxTheApp->CallAfter([this, alive, local, name, error, exists] {
+    const bool lost = !error.empty() && session->connection_lost();
+    if (!alive->load()) return;
+    wxTheApp->CallAfter([this, alive, local, name, error, exists, lost] {
       if (!alive->load()) return;
       set_busy(false);
       if (exists) {
@@ -458,15 +529,14 @@ void FilesWindow::upload_file(const std::filesystem::path& local, const std::str
         return;
       }
       if (!error.empty()) {
-        status_->SetLabel(L"Файл не загружен");
-        wxMessageBox(wxString::FromUTF8(error), L"Файлы", wxOK | wxICON_ERROR, this);
+        show_error(error, lost);
         return;
       }
-      status_->SetLabel(L"Загружено");
+      status_->SetLabel(L"Загружено · " + wxString::FromUTF8(name));
       try {
         refresh();
       } catch (const std::exception& exc) {
-        status_->SetLabel(L"Загружено. Список не обновлён: " + wxString::FromUTF8(exc.what()));
+        show_error(std::string("Загружено. Список не обновлён: ") + exc.what(), session_->connection_lost());
       }
     });
   }).detach();

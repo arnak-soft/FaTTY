@@ -1,7 +1,9 @@
 #include "ui/backup_journal_window.hpp"
 
 #include "core/journal.hpp"
+#include "core/paths.hpp"
 #include "core/util.hpp"
+#include "net/sftp_session.hpp"
 #include "ui/chrome.hpp"
 #include "ui/dialogs.hpp"
 #include "ui/theme.hpp"
@@ -45,7 +47,9 @@ BackupJournalWindow::BackupJournalWindow(wxWindow* parent, std::shared_ptr<Backu
   list_->AppendColumn(L"Задание", wxLIST_FORMAT_LEFT, FromDIP(200));
   list_->AppendColumn(L"VPS", wxLIST_FORMAT_LEFT, FromDIP(120));
   list_->AppendColumn(L"Результат", wxLIST_FORMAT_LEFT, FromDIP(120));
-  list_->AppendColumn(L"Длит.", wxLIST_FORMAT_LEFT, FromDIP(80));
+  list_->AppendColumn(L"Длит.", wxLIST_FORMAT_LEFT, FromDIP(65));
+  list_->AppendColumn(L"Архив", wxLIST_FORMAT_LEFT, FromDIP(165));
+  list_->AppendColumn(L"Размер", wxLIST_FORMAT_RIGHT, FromDIP(80));
   auto* list_sz = new wxBoxSizer(wxVERTICAL);
   list_sz->Add(list_, 1, wxEXPAND);
   list_card->SetSizer(list_sz);
@@ -68,9 +72,28 @@ BackupJournalWindow::BackupJournalWindow(wxWindow* parent, std::shared_ptr<Backu
   top->Add(del, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
   top->Add(clear, 0, wxALIGN_CENTER_VERTICAL);
 
+  archive_action_ = make_button(panel, L"Путь к архиву", BtnIcon::Folder);
+  archive_action_->Disable();
+  archive_action_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    const auto* entry = selected();
+    if (!entry || entry->archive_path.empty()) return;
+    if (entry->archive_local) {
+      const auto folder = std::filesystem::path(wxString::FromUTF8(entry->archive_path).ToStdWstring()).parent_path();
+      std::error_code ec;
+      if (!folder.is_absolute() || !std::filesystem::is_directory(folder, ec)) {
+        wxMessageBox(L"Папка архива недоступна.", L"Резервные копии", wxOK | wxICON_INFORMATION, this);
+      } else {
+        open_path(folder);
+      }
+    } else if (wxTheClipboard->Open()) {
+      wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(entry->archive_path)));
+      wxTheClipboard->Close();
+    }
+  });
   auto* split = new wxBoxSizer(wxVERTICAL);
   split->Add(list_card, 1, wxEXPAND);
   split->Add(detail_card, 1, wxEXPAND | wxTOP, 8);
+  split->Add(archive_action_, 0, wxALIGN_RIGHT | wxTOP, 8);
   auto* root = new wxBoxSizer(wxVERTICAL);
   root->Add(top, 0, wxEXPAND | wxALL, 8);
   root->Add(split, 1, wxEXPAND | wxALL, 8);
@@ -82,12 +105,8 @@ BackupJournalWindow::BackupJournalWindow(wxWindow* parent, std::shared_ptr<Backu
 
   reload();
   filter_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { reload(); });
-  list_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent& e) {
-    long i = e.GetIndex();
-    if (i >= 0 && i < static_cast<long>(entries_.size())) {
-      detail_->SetValue(wxString::FromUTF8(entries_[static_cast<std::size_t>(i)].as_text()));
-    }
-  });
+  list_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) { update_details(); });
+  list_->Bind(wxEVT_LIST_ITEM_DESELECTED, [this](wxListEvent&) { update_details(); });
   copy->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     long i = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
     if (i < 0) return;
@@ -144,12 +163,27 @@ BackupJournalWindow::~BackupJournalWindow() {
   if (journal_ && listener_id_) journal_->remove_listener(listener_id_);
 }
 
+const BackupJournalEntry* BackupJournalWindow::selected() const {
+  const auto row = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+  return row >= 0 && static_cast<std::size_t>(row) < entries_.size() ? &entries_[static_cast<std::size_t>(row)] : nullptr;
+}
+
+void BackupJournalWindow::update_details() {
+  const auto* entry = selected();
+  detail_->ChangeValue(entry ? wxString::FromUTF8(entry->as_text()) : wxString{});
+  archive_action_->SetLabel(!entry || entry->archive_path.empty() ? L"Путь к архиву" :
+                            entry->archive_local ? L"Открыть папку" : L"Скопировать путь");
+  archive_action_->Enable(entry && !entry->archive_path.empty());
+  Layout();
+}
+
 void BackupJournalWindow::delete_selected() {
   long i = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
   if (i < 0 || i >= static_cast<long>(entries_.size())) return;
+  const auto id = entries_[static_cast<std::size_t>(i)].id;
   if (!ask_confirm(this, L"Удалить", L"Удалить выбранную запись журнала?", L"Удалить", false, BtnIcon::Trash))
     return;
-  journal_->remove(entries_[static_cast<std::size_t>(i)].id);
+  journal_->remove(id);
   detail_->Clear();
   reload();
 }
@@ -157,24 +191,35 @@ void BackupJournalWindow::delete_selected() {
 void BackupJournalWindow::reload() {
   if (!journal_ || !list_) return;
   const auto filter = to_lower(trim(std::string(filter_->GetValue().utf8_string())));
+  const auto* previous = selected();
+  const auto keep = previous ? previous->id : std::string{};
   entries_.clear();
   for (auto& e : journal_->load()) {
     if (!filter.empty()) {
       const auto hay = to_lower(e.job_name + " " + e.server_name + " " + e.status_display() + " " +
-                                e.kind_label + " " + e.dest_label + " " + e.error + " " + e.archive_name);
+                                e.kind_label + " " + e.dest_label + " " + e.error + " " + e.archive_name + " " + e.archive_path);
       if (hay.find(filter) == std::string::npos) continue;
     }
     entries_.push_back(std::move(e));
   }
   list_->DeleteAllItems();
+  long selected_row = entries_.empty() ? -1 : 0;
   for (long row = 0; row < static_cast<long>(entries_.size()); ++row) {
     const auto& e = entries_[static_cast<std::size_t>(row)];
     list_->InsertItem(row, wxString::FromUTF8(e.started_display()));
     list_->SetItem(row, 1, wxString::FromUTF8(e.job_name.empty() ? "—" : e.job_name));
     list_->SetItem(row, 2, wxString::FromUTF8(e.server_name.empty() ? "—" : e.server_name));
     list_->SetItem(row, 3, wxString::FromUTF8(e.status_display()));
+    list_->SetItem(row, 5, wxString::FromUTF8(e.archive_name));
+    if (!e.archive_name.empty()) list_->SetItem(row, 6, wxString::FromUTF8(format_size(e.archive_bytes)));
+    if (e.id == keep) selected_row = row;
     list_->SetItem(row, 4, wxString::FromUTF8(format_duration(e.duration_sec)));
   }
+  if (selected_row >= 0) {
+    list_->SetItemState(selected_row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
+                        wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+  }
+  update_details();
 }
 
 }  // namespace fatty

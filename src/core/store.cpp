@@ -910,6 +910,9 @@ Config load_config_from(const std::filesystem::path& path) {
     j.last_status = raw.value("last_status", "");
     j.last_error = raw.value("last_error", "");
     j.last_archive_name = raw.value("last_archive_name", "");
+    const bool latest_succeeded = j.last_status == "ok" || j.last_status == "warned";
+    j.last_success_unix = std::max(0.0, raw.value("last_success_unix",
+        latest_succeeded && !j.last_archive_name.empty() ? j.last_run_unix : 0.0));
     clamp_backup_job(j);
     if (j.source_server_id.empty()) continue;
     cfg.backup_jobs.push_back(std::move(j));
@@ -1254,6 +1257,7 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"last_run_unix", j.last_run_unix},
         {"last_status", j.last_status},
         {"last_error", j.last_error},
+        {"last_success_unix", j.last_success_unix},
         {"last_archive_name", j.last_archive_name},
         {"last_archive_bytes", j.last_archive_bytes},
     };

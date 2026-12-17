@@ -238,7 +238,7 @@ BackupRunResult BackupEngine::run(BackupJob& job, Config& config, LogCb on_log, 
   std::filesystem::path local_dir;
   const std::filesystem::path* local_ptr = nullptr;
   if (job.dest_kind == BackupDestKind::LocalPc) {
-    local_dir = std::filesystem::path(job.dest_path);
+    local_dir = std::filesystem::path(std::u8string(job.dest_path.begin(), job.dest_path.end()));
     local_ptr = &local_dir;
   } else if (job.dest_kind == BackupDestKind::SameVps) {
     dest_server = source;
@@ -385,6 +385,13 @@ BackupRunResult BackupEngine::run(BackupJob& job, Config& config, LogCb on_log, 
     result.ok = true;
     result.status = result.warned ? "warned" : "ok";
     result.archive_name = archive_name;
+    result.archive_local = job.dest_kind == BackupDestKind::LocalPc;
+    if (result.archive_local) {
+      const auto path = (local_dir / archive_name).u8string();
+      result.archive_path.assign(path.begin(), path.end());
+    } else {
+      result.archive_path = posix_join(job.dest_path, archive_name);
+    }
     result.archive_bytes = archive_bytes;
     job.last_status = result.status;
     job.last_error.clear();

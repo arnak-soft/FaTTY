@@ -26,11 +26,22 @@ void test_journal() {
   e.exit_code = 0;
   e.output = "hello\nworld";
   e.started_at = now_iso();
+  e.start_cwd = std::string{};
+  e.remote_shell = "sh";
   journal.append(e);
   auto items = journal.load();
   expect(items.size() == 1, "journal size");
   expect(items[0].output == "hello\nworld", "journal stores output");
   expect(items[0].as_text().find("hello") != std::string::npos, "as_text includes output");
+  const auto recorded = journal.load().front();
+  expect(recorded.start_cwd.has_value() && recorded.start_cwd->empty() && recorded.remote_shell == "sh",
+         "journal distinguishes the home directory from a legacy missing start directory");
+  JournalEntry failed;
+  failed.status = "failed";
+  failed.exit_code = 9;
+  expect(run_result_detail(failed).find("9") != std::string::npos, "command failure indicates exit code");
+  failed.error = "host unavailable";
+  expect(run_result_detail(failed) == failed.error, "run result retains the error reason");
   expect(status_from_exit(0) == "ok", "status ok");
   expect(status_from_exit(124) == "timeout", "status timeout");
   expect(status_from_exit(130) == "cancelled", "status cancel");

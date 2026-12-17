@@ -116,6 +116,23 @@ void SFTPSession::cancel_transfer() {
   cancel_ = true;
 }
 
+bool SFTPSession::connection_lost() const {
+  if (!raw_ || !sftp_) return true;
+  auto* session = static_cast<LIBSSH2_SESSION*>(ssh_libssh2_session(raw_));
+  switch (libssh2_session_last_errno(session)) {
+    case LIBSSH2_ERROR_SOCKET_NONE:
+    case LIBSSH2_ERROR_SOCKET_SEND:
+    case LIBSSH2_ERROR_SOCKET_RECV:
+    case LIBSSH2_ERROR_SOCKET_DISCONNECT:
+    case LIBSSH2_ERROR_SOCKET_TIMEOUT:
+    case LIBSSH2_ERROR_CHANNEL_CLOSED:
+    case LIBSSH2_ERROR_CHANNEL_EOF_SENT:
+      return true;
+    default:
+      return false;
+  }
+}
+
 void SFTPSession::chdir(const std::string& path) {
   auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
   if (!sftp) throw SFTPError("SFTP-сессия закрыта");
@@ -144,7 +161,8 @@ std::vector<RemoteEntry> SFTPSession::listdir() {
   char name[512];
   char longentry[512];
   LIBSSH2_SFTP_ATTRIBUTES attrs{};
-  while (libssh2_sftp_readdir_ex(handle, name, sizeof(name), longentry, sizeof(longentry), &attrs) > 0) {
+  int read_result = 0;
+  while ((read_result = libssh2_sftp_readdir_ex(handle, name, sizeof(name), longentry, sizeof(longentry), &attrs)) > 0) {
     std::string nm = name;
     if (nm.empty() || nm == "." || nm == "..") continue;
     RemoteEntry e;
@@ -163,7 +181,15 @@ std::vector<RemoteEntry> SFTPSession::listdir() {
     e.mtime = (attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ? static_cast<long long>(attrs.mtime) : 0;
     entries.push_back(std::move(e));
   }
+  const bool lost = read_result < 0 && connection_lost();
   libssh2_sftp_closedir(handle);
+  if (read_result < 0) {
+    if (lost) {
+      auto* session = static_cast<LIBSSH2_SESSION*>(ssh_libssh2_session(raw_));
+      libssh2_session_set_last_error(session, LIBSSH2_ERROR_SOCKET_DISCONNECT, "SFTP connection lost");
+    }
+    throw SFTPError("Не удалось прочитать каталог полностью");
+  }
   std::sort(entries.begin(), entries.end(), [](const RemoteEntry& a, const RemoteEntry& b) {
     if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
     return to_lower(a.name) < to_lower(b.name);

@@ -74,6 +74,7 @@ json entry_to_json(const JournalEntry& e) {
       {"title", e.title},
       {"command", e.command},
       {"cwd", e.cwd},
+      {"remote_shell", e.remote_shell},
       {"login_shell", e.login_shell},
       {"timeout_sec", e.timeout_sec},
       {"status", e.status},
@@ -81,6 +82,7 @@ json entry_to_json(const JournalEntry& e) {
       {"error", e.error},
       {"output", e.output},
   };
+  if (e.start_cwd) j["start_cwd"] = *e.start_cwd;
   if (e.exit_code) {
     j["exit_code"] = *e.exit_code;
   } else {
@@ -107,6 +109,8 @@ JournalEntry parse_entry(const json& raw) {
   e.title = raw.value("title", "");
   e.command = raw.value("command", "");
   e.cwd = raw.value("cwd", "");
+  if (raw.contains("start_cwd") && raw["start_cwd"].is_string()) e.start_cwd = raw["start_cwd"].get<std::string>();
+  e.remote_shell = raw.value("remote_shell", "");
   e.login_shell = raw.value("login_shell", true);
   e.timeout_sec = raw.value("timeout_sec", 180);
   if (raw.contains("exit_code") && !raw["exit_code"].is_null()) {
@@ -142,6 +146,14 @@ std::string run_result_label(const std::string& status) {
   if (status == "cancelled") return "Прервано";
   if (status == "failed") return "Ошибка команды";
   return "Сбой запуска";
+}
+
+std::string run_result_detail(const JournalEntry& entry) {
+  if (!entry.error.empty()) return entry.error;
+  if (entry.status == "failed" && entry.exit_code) {
+    return "Команда завершилась с кодом " + std::to_string(*entry.exit_code);
+  }
+  return run_result_label(entry.status);
 }
 
 std::string kind_label(const std::string& kind) {
@@ -310,9 +322,9 @@ std::string JournalEntry::as_text() const {
   ss << "VPS: " << server_name << "  (" << target() << ")\n";
   ss << "Тип: " << kind_label(kind) << "\n";
   ss << "Название: " << (title.empty() ? "—" : title) << "\n";
-  if (!cwd.empty()) {
-    ss << "Каталог: " << cwd << "\n";
-  }
+  if (start_cwd) ss << "Каталог запуска: " << (start_cwd->empty() ? "~" : *start_cwd) << "\n";
+  if (!cwd.empty()) ss << "Каталог после запуска: " << cwd << "\n";
+  if (!remote_shell.empty()) ss << "Оболочка: " << remote_shell << "\n";
   std::string result = status_display();
   if (exit_code && status != "ok" && status != "failed") {
     result = status_label(status) + " (код " + std::to_string(*exit_code) + ")";

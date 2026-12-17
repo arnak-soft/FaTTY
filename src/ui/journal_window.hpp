@@ -4,6 +4,7 @@
 #include "ui/layout.hpp"
 
 #include <wx/frame.h>
+#include <wx/choice.h>
 #include <wx/listctrl.h>
 #include <atomic>
 #include <functional>
@@ -17,9 +18,11 @@ class JournalWindow : public wxFrame {
                 std::function<void(const JournalEntry&)> on_rerun, AppSettings* settings = nullptr,
                 std::function<void()> persist = {});
   ~JournalWindow() override;
+  void focus_entry(const std::string& id);
 
  private:
   void reload();
+  bool select_entry(const std::string& id);
   void reload_preserving_selection();
   void delete_selected();
   std::shared_ptr<Journal> journal_;
@@ -29,6 +32,9 @@ class JournalWindow : public wxFrame {
   wxListCtrl* list_{};
   wxTextCtrl* detail_{};
   wxTextCtrl* filter_{};
+  wxChoice* servers_filter_{};
+  wxChoice* results_filter_{};
+  std::vector<std::string> server_keys_;
   int listener_id_ = 0;
 };
 

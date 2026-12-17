@@ -20,6 +20,12 @@
 
 namespace fatty {
 
+namespace {
+std::string server_key(const JournalEntry& entry) {
+  return entry.server_id.empty() ? entry.target() : entry.server_id;
+}
+}  // namespace
+
 JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
                              std::function<void(const JournalEntry&)> on_rerun, AppSettings* settings,
                              std::function<void()> persist)
@@ -33,6 +39,11 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   if (!had_geometry) CentreOnParent();
   auto* panel = new wxPanel(this);
   filter_ = new wxTextCtrl(panel, wxID_ANY);
+  filter_->SetHint(L"Команда, сервер или текст вывода");
+  servers_filter_ = new wxChoice(panel, wxID_ANY);
+  const wxArrayString results{L"Все результаты", L"Только ошибки", L"Успешные", L"Прерванные"};
+  results_filter_ = new wxChoice(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize, results);
+  results_filter_->SetSelection(0);
   auto* rerun = make_button(panel, L"Повтор", BtnIcon::Repeat);
   auto* copy = make_button(panel, L"Копировать", BtnIcon::Copy);
   auto* save = make_button(panel, L"Сохранить…", BtnIcon::Save);
@@ -69,6 +80,10 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   split->Add(list_card, 1, wxEXPAND);
   split->Add(detail_card, 1, wxEXPAND | wxTOP, 8);
   auto* root = new wxBoxSizer(wxVERTICAL);
+  auto* facets = new wxBoxSizer(wxHORIZONTAL);
+  facets->Add(servers_filter_, 1, wxRIGHT | wxALIGN_CENTER_VERTICAL, 8);
+  facets->Add(results_filter_, 0, wxALIGN_CENTER_VERTICAL);
+  root->Add(facets, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, 8);
   root->Add(top, 0, wxEXPAND | wxALL, 8);
   root->Add(split, 1, wxEXPAND | wxALL, 8);
   panel->SetSizer(root);
@@ -77,7 +92,9 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   SetSizer(outer);
   apply_dark(this);
   reload();
-  filter_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { reload(); });
+  filter_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { reload_preserving_selection(); });
+  servers_filter_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { reload_preserving_selection(); });
+  results_filter_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { reload_preserving_selection(); });
   list_->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent& e) {
     long i = e.GetIndex();
     if (i >= 0 && i < static_cast<long>(entries_.size())) {
@@ -86,7 +103,10 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   });
   rerun->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     long i = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    if (i >= 0 && on_rerun_) on_rerun_(entries_[static_cast<std::size_t>(i)]);
+    if (i >= 0 && on_rerun_) {
+      const auto entry = entries_[static_cast<std::size_t>(i)];
+      on_rerun_(entry);
+    }
   });
   copy->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     long i = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
@@ -161,20 +181,35 @@ void JournalWindow::reload_preserving_selection() {
   std::string keep_id;
   if (sel >= 0 && sel < static_cast<long>(entries_.size())) keep_id = entries_[static_cast<std::size_t>(sel)].id;
   reload();
-  if (keep_id.empty()) return;
+  if (!keep_id.empty()) select_entry(keep_id);
+}
+
+bool JournalWindow::select_entry(const std::string& id) {
   for (std::size_t i = 0; i < entries_.size(); ++i) {
-    if (entries_[i].id == keep_id) {
-      list_->SetItemState(static_cast<long>(i), wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
-                          wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
-      break;
-    }
+    if (entries_[i].id != id) continue;
+    const auto row = static_cast<long>(i);
+    list_->SetItemState(row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
+                        wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+    list_->EnsureVisible(row);
+    detail_->ChangeValue(wxString::FromUTF8(entries_[i].as_text()));
+    return true;
   }
+  return false;
+}
+
+void JournalWindow::focus_entry(const std::string& id) {
+  if (id.empty() || select_entry(id)) return;
+  servers_filter_->SetSelection(0);
+  results_filter_->SetSelection(0);
+  filter_->ChangeValue(L"");
+  reload();
+  if (!select_entry(id)) detail_->ChangeValue(L"Запись больше недоступна в журнале.");
 }
 
 void JournalWindow::delete_selected() {
   long i = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
   if (i < 0 || i >= static_cast<long>(entries_.size())) return;
-  const auto& e = entries_[static_cast<std::size_t>(i)];
+  const auto e = entries_[static_cast<std::size_t>(i)];
   auto preview = e.command_preview(48);
   auto msg = preview.empty() ? wxString(L"Удалить эту запись из журнала?")
                              : wxString::FromUTF8("Удалить запись «" + preview + "»?");
@@ -193,15 +228,41 @@ void JournalWindow::delete_selected() {
 
 void JournalWindow::reload() {
   auto all = journal_->load();
-  auto q = to_lower(trim(std::string(filter_->GetValue().utf8_string())));
-  entries_.clear();
-  for (const auto& e : all) {
-    if (!q.empty()) {
-      auto hay = to_lower(e.server_name + " " + e.command + " " + e.title);
-      if (hay.find(q) == std::string::npos && to_lower(e.output).find(q) == std::string::npos) continue;
-    }
-    entries_.push_back(e);
+  const auto query = filter_->GetValue().Strip(wxString::both).Lower();
+  const auto previous = servers_filter_->GetSelection();
+  const auto server = previous > 0 && static_cast<std::size_t>(previous) <= server_keys_.size()
+      ? server_keys_[static_cast<std::size_t>(previous - 1)] : std::string{};
+  servers_filter_->Clear();
+  servers_filter_->Append(L"Все VPS");
+  server_keys_.clear();
+  int index = 0;
+  for (const auto& entry : all) {
+    const auto key = server_key(entry);
+    if (key.empty() || std::find(server_keys_.begin(), server_keys_.end(), key) != server_keys_.end()) continue;
+    const auto label = entry.server_name.empty() ? entry.target() : entry.server_name;
+    auto caption = wxString::FromUTF8(label);
+    if (!entry.host.empty() && entry.host != label) caption += L" · " + wxString::FromUTF8(entry.host);
+    servers_filter_->Append(caption);
+    server_keys_.push_back(key);
+    if (key == server) index = static_cast<int>(server_keys_.size());
   }
+  servers_filter_->SetSelection(index);
+  const int result = results_filter_->GetSelection();
+  entries_.clear();
+  for (auto& entry : all) {
+    if (index > 0 && server_key(entry) != server) continue;
+    if (result == 1 && entry.status != "error" && entry.status != "failed" &&
+        entry.status != "connection_error" && entry.status != "timeout") continue;
+    if (result == 2 && entry.status != "ok") continue;
+    if (result == 3 && entry.status != "cancelled") continue;
+    if (!query.empty()) {
+      const auto hay = wxString::FromUTF8(entry.server_name + " " + entry.target() + " " + entry.command +
+                                          " " + entry.title + " " + entry.error + " " + entry.output).Lower();
+      if (!hay.Contains(query)) continue;
+    }
+    entries_.push_back(std::move(entry));
+  }
+  detail_->Clear();
   list_->DeleteAllItems();
   for (const auto& e : entries_) {
     long row = list_->InsertItem(list_->GetItemCount(), wxString::FromUTF8(e.started_display()));

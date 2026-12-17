@@ -139,6 +139,22 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
     auto dir = trim(working_dir);
     if (!dir.empty()) cwd = dir;
   }
+  JournalEntry entry;
+  entry.id = new_uuid();
+  entry.started_at = now_iso();
+  entry.server_id = server.id;
+  entry.server_name = server.name.empty() ? server.host : server.name;
+  entry.host = server.host;
+  entry.port = server.port;
+  entry.username = server.username;
+  entry.title = title;
+  entry.command_id = command_id;
+  entry.kind = kind;
+  entry.start_cwd = cwd;
+  entry.remote_shell = normalize_remote_shell(remote_shell.empty() ? server.remote_shell : remote_shell);
+  entry.login_shell = login_shell;
+  entry.timeout_sec = timeout;
+  if (host_.output_context) host_.output_context(entry, false);
   if (host_.set_status && host_.busy_label) host_.set_status(*host_.busy_label);
   const wxColour meta = Theme::meta();
   if (host_.append_output) {
@@ -146,19 +162,16 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
     host_.append_output(title + "  •  " + server.name + "\n", &meta);
   }
   if (host_.session) *host_.session = std::make_shared<SSHSession>();
-  auto started = now_iso();
   auto t0 = std::chrono::steady_clock::now();
   Server srv = std::move(server);
-  const std::string shell = normalize_remote_shell(
-      remote_shell.empty() ? srv.remote_shell : remote_shell);
   auto alive = host_.alive;
   auto session = host_.session ? *host_.session : nullptr;
   auto journal = host_.journal;
   auto running = host_.worker_running;
   if (running) running->store(true);
   std::thread([this, host = host_, alive, session, journal, running, srv, command = std::move(command), timeout,
-               login_shell, title = std::move(title), command_id = std::move(command_id), kind = std::move(kind), cwd,
-               started, t0, shell = std::move(shell), on_done = std::move(on_done)] {
+               login_shell, title = std::move(title), kind = std::move(kind), cwd,
+               entry = std::move(entry), t0, on_done = std::move(on_done)]() mutable {
     struct RunningGuard {
       std::shared_ptr<std::atomic<bool>> flag;
       ~RunningGuard() {
@@ -191,7 +204,7 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
                                      post([append, chunk] { append(chunk, nullptr); });
                                    }
                                  },
-                                 cwd, shell, true, false);
+                                 cwd, entry.remote_shell, true, false);
       code = result.exit_code;
       status = status_from_exit(code);
       if (!result.cwd.empty()) new_cwd = result.cwd;
@@ -216,28 +229,16 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
       }
     }
     auto duration = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    entry.finished_at = now_iso();
+    entry.duration_sec = duration;
+    entry.cwd = new_cwd;
+    if (error.empty()) entry.exit_code = code;
+    entry.status = status;
+    entry.error = error;
     if (journal) {
-      JournalEntry e;
-      e.started_at = started;
-      e.finished_at = now_iso();
-      e.duration_sec = duration;
-      e.server_id = srv.id;
-      e.server_name = srv.name;
-      e.host = srv.host;
-      e.port = srv.port;
-      e.username = srv.username;
-      e.command_id = command_id;
-      e.title = title;
-      e.command = command;
-      e.cwd = new_cwd;
-      e.login_shell = login_shell;
-      e.timeout_sec = timeout;
-      if (error.empty()) e.exit_code = code;
-      e.status = status;
-      e.kind = kind;
-      e.error = error;
-      e.output = truncated ? ("…\n" + captured) : captured;
-      journal->append(e);
+      entry.output = truncated ? ("…\n" + captured) : std::move(captured);
+      journal->append(entry);
+      entry.output.clear();
     }
     if (running) running->store(false);
     guard.flag.reset();
@@ -248,19 +249,20 @@ void RunController::start_ssh_run(Server server, std::string command, int timeou
       const auto shortened = preview.size() > 70 ? preview.Left(69) + L"…" : preview;
       status_title += " — " + std::string(shortened.utf8_string());
     }
-    post([this, alive, host, srv, title, status_title, code, status, error, new_cwd, on_done, kind] {
+    post([this, alive, host, srv, title, status_title, code, status, new_cwd, on_done, kind,
+          entry = std::move(entry)] {
       if (!alive || !alive->load()) return;
       if (host.remote_cwd && !new_cwd.empty()) (*host.remote_cwd)[srv.id] = new_cwd;
       if (host.update_cwd_label) host.update_cwd_label();
       if (host.session) host.session->reset();
+      if (host.output_context) host.output_context(entry, true);
       if (on_done) {
         on_done(code, status);
         return;
       }
       if (host.on_command_finished) host.on_command_finished(title, srv.name, status, kind);
       if (host.set_status) {
-        auto result = run_result_label(status);
-        if (error.empty() && code != 0 && status == "failed") result += " (код " + std::to_string(code) + ")";
+        const auto result = run_result_detail(entry);
         host.set_status(result + " · " + srv.name + " · " + status_title);
       }
       pump_run_queue();

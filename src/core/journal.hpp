@@ -25,6 +25,8 @@ struct JournalEntry {
   std::string title;
   std::string command;
   std::string cwd;
+  std::optional<std::string> start_cwd;
+  std::string remote_shell;
   bool login_shell = true;
   int timeout_sec = 180;
   std::optional<int> exit_code;
@@ -59,6 +61,7 @@ std::string format_duration(double seconds);
 std::string status_from_exit(int code);
 std::string status_label(const std::string& status);
 std::string run_result_label(const std::string& status);
+std::string run_result_detail(const JournalEntry& entry);
 std::string kind_label(const std::string& kind);
 /// Секунды с finished_at (или started_at). −1, если время неизвестно.
 double journal_age_sec(const JournalEntry& entry);

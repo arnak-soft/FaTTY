@@ -61,6 +61,7 @@ class RunController {
     std::function<void()> queue_changed;
     std::function<void()> update_cwd_label;
     std::function<void(const std::string&)> set_status;
+    std::function<void(const JournalEntry&, bool finished)> output_context;
     /// Запуск связки из очереди (или сразу, если контроллер свободен).
     std::function<void(const Server&, const std::string& bundle_id, const std::string& bundle_name,
                        std::vector<Command> cmds, int interval_sec)>

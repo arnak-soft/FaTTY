@@ -174,6 +174,7 @@ struct BackupJob {
   double last_run_unix = 0.0;
   std::string last_status;
   std::string last_error;
+  double last_success_unix = 0;
   std::string last_archive_name;
   std::int64_t last_archive_bytes = 0;
 

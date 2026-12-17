@@ -54,6 +54,7 @@ bool BundleController::start(const Server& server, const std::string& bundle_id,
   started_ = std::chrono::steady_clock::now();
   server_ = server;
   cmds_ = std::move(cmds);
+  if (host_.on_begin) host_.on_begin(bundle_id_, server_.id, cmds_);
   if (host_.busy_label) *host_.busy_label = "Связка «" + name_ + "»";
   if (host_.set_busy) host_.set_busy(true);
   if (host_.settings && host_.settings->clear_output_before_run && host_.output) host_.output->Clear();
@@ -83,8 +84,10 @@ void BundleController::run_step() {
     host_.set_status(*host_.busy_label);
   }
   if (!host_.run_step) return;
+  if (host_.on_step) host_.on_step(bundle_id_, index_, "running");
   host_.run_step(server_, c, [this](int code, std::string status) {
     if (!active_) return;
+    if (host_.on_step) host_.on_step(bundle_id_, index_, cancel_ && status != "ok" ? "cancelled" : status);
     if (cancel_ || status == "cancelled") {
       finish("прервано");
       return;
@@ -94,9 +97,8 @@ void BundleController::run_step() {
       last_status_ = status;
       if (host_.append_output) {
         const wxColour err = Theme::err();
-        host_.append_output("\nСвязка остановлена: команда завершилась с ошибкой (код " + std::to_string(code) +
-                                ").\n",
-                            &err);
+        host_.append_output("\nСвязка остановлена на шаге " + std::to_string(index_ + 1) +
+                            ": " + run_result_label(status) + ".\n", &err);
       }
       finish("ошибка");
       return;

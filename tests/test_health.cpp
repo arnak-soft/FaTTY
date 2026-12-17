@@ -10,6 +10,13 @@ using namespace fatty;
 namespace fatty::test {
 
 void test_health() {
+  HealthSnapshot freshness;
+  expect(format_health_freshness(freshness, 1000) == "Проверка ещё не выполнялась", "no health check");
+  freshness.checked_at = 820;
+  expect(format_health_freshness(freshness, 1000) == "Обновлено: 3 мин назад", "health freshness");
+  freshness.level = HealthLevel::Offline;
+  expect(format_health_freshness(freshness, 1000) == "Последняя проверка не удалась · 3 мин назад",
+         "failed health check does not imply fresh metrics");
   const char* sample = R"(
 Welcome to Ubuntu 22.04
 FATTYHEALTH v1

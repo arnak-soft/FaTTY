@@ -50,6 +50,8 @@ json entry_to_json(const BackupJournalEntry& e) {
       {"status", e.status},
       {"error", e.error},
       {"archive_name", e.archive_name},
+      {"archive_path", e.archive_path},
+      {"archive_local", e.archive_local},
       {"archive_bytes", e.archive_bytes},
       {"manual", e.manual},
       {"log", e.log},
@@ -72,6 +74,8 @@ BackupJournalEntry parse_entry(const json& raw) {
   e.status = raw.value("status", "error");
   e.error = raw.value("error", "");
   e.archive_name = raw.value("archive_name", "");
+  e.archive_path = raw.value("archive_path", "");
+  e.archive_local = raw.value("archive_local", false);
   e.archive_bytes = raw.value("archive_bytes", static_cast<std::int64_t>(0));
   e.manual = raw.value("manual", false);
   e.log = raw.value("log", "");
@@ -113,6 +117,7 @@ std::string BackupJournalEntry::as_text() const {
     if (archive_bytes > 0) ss << " (" << archive_bytes << " байт)";
     ss << "\n";
   }
+  if (!archive_path.empty()) ss << "Путь к архиву: " << archive_path << "\n";
   ss << "\nЖурнал:\n" << (log.empty() ? "—" : log);
   return ss.str();
 }

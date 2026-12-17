@@ -525,9 +525,9 @@ BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* moni
   list_->AppendColumn(L"VPS", wxLIST_FORMAT_LEFT, FromDIP(100));
   list_->AppendColumn(L"Тип", wxLIST_FORMAT_LEFT, FromDIP(90));
   list_->AppendColumn(L"Куда", wxLIST_FORMAT_LEFT, FromDIP(110));
-  list_->AppendColumn(L"Статус", wxLIST_FORMAT_LEFT, FromDIP(70));
-  list_->AppendColumn(L"Последний раз", wxLIST_FORMAT_LEFT, FromDIP(140));
-  list_->AppendColumn(L"Авто", wxLIST_FORMAT_LEFT, FromDIP(50));
+  list_->AppendColumn(L"Расписание", wxLIST_FORMAT_LEFT, FromDIP(145));
+  list_->AppendColumn(L"Последняя успешная копия", wxLIST_FORMAT_LEFT, FromDIP(185));
+  list_->AppendColumn(L"Последний результат FaTTY", wxLIST_FORMAT_LEFT, FromDIP(180));
   root->Add(list_, 1, wxEXPAND | wxLEFT | wxRIGHT, 8);
 
   auto* buttons = new wxBoxSizer(wxHORIZONTAL);
@@ -551,6 +551,9 @@ BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* moni
 
   auto* log_header = new wxBoxSizer(wxHORIZONTAL);
   log_header->Add(new wxStaticText(this, wxID_ANY, L"Текущий запуск"), 0, wxALIGN_CENTER_VERTICAL);
+  cron_result_hint_ = new wxStaticText(this, wxID_ANY, L"Результат серверного cron ещё не получен.");
+  cron_result_hint_->Hide();
+  root->Add(cron_result_hint_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
   log_header->AddStretchSpacer();
   cron_status_ = new wxStaticText(this, wxID_ANY, L"");
   log_header->Add(cron_status_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
@@ -643,12 +646,18 @@ void BackupWindow::rebuild_list() {
     list_->SetItem(row, 1, wxString::FromUTF8(s ? (s->name.empty() ? s->host : s->name) : "?"));
     list_->SetItem(row, 2, wxString::FromUTF8(backup_kind_label(j.kind)));
     list_->SetItem(row, 3, wxString::FromUTF8(backup_dest_label(j.dest_kind)));
-    wxString st = wxString::FromUTF8(j.last_status.empty() ? "—" : j.last_status);
-    if (!j.last_error.empty()) st += L" / " + wxString::FromUTF8(clip(j.last_error, 40));
-    list_->SetItem(row, 4, st);
-    const auto when = format_unix_local(j.last_run_unix);
-    list_->SetItem(row, 5, wxString::FromUTF8(when.empty() ? "—" : when));
-    list_->SetItem(row, 6, j.enabled ? L"да" : L"нет");
+    const auto schedule = j.cron_installed ? L"Cron установлен" :
+        j.schedule_mode == BackupScheduleMode::Cron ? L"Cron не установлен" :
+        j.enabled ? L"По расписанию FaTTY" : L"Выключено";
+    list_->SetItem(row, 4, schedule);
+    const auto when = format_unix_local(j.last_success_unix);
+    list_->SetItem(row, 5, when.empty() ? wxString(j.last_archive_name.empty() ? L"Нет записей" : L"Дата неизвестна")
+                                     : wxString::FromUTF8(when) + L" · " + wxString::FromUTF8(j.last_archive_name));
+    BackupJournalEntry history;
+    history.status = j.last_status;
+    const auto result = j.last_status.empty() ? wxString(L"Нет результата") :
+                                               wxString::FromUTF8(history.status_display());
+    list_->SetItem(row, 6, result);
     row_job_ids_.push_back(j.id);
     if (j.id == selected_id) selected_row = row;
     ++row;
@@ -787,6 +796,8 @@ void BackupWindow::uninstall_cron_selected() {
 void BackupWindow::update_action_buttons() {
   const auto* job = selected_job();
   const bool ready = job && !maintenance_busy_;
+  cron_result_hint_->Show(job && job->cron_installed);
+  Layout();
   edit_btn_->Enable(ready);
   delete_btn_->Enable(ready);
   run_btn_->Enable(ready);

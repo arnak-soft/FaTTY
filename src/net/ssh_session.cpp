@@ -207,7 +207,7 @@ LIBSSH2_SESSION* handshake_and_auth(SOCKET sock, const Server& server) {
   if (!authed) {
     libssh2_session_disconnect(session, "bye");
     libssh2_session_free(session);
-    throw SSHError("Не удалось подключиться: " + (last.empty() ? std::string("аутентификация") : last));
+    throw SSHError("Сервер отклонил вход для " + server.username + (last.empty() ? std::string{} : ": " + last));
   }
   libssh2_keepalive_config(session, 1, 15);
   return session;

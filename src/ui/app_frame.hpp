@@ -104,6 +104,7 @@ class AppFrame : public wxFrame {
   void advance_command_selection();
   void start_bundle(const std::string& bundle_id_override = {});
   void open_bundle_steps();
+  void retry_bundle_step(const std::string& bundle_id);
   void apply_server_appearance();
   void append_output(const std::string& text, const wxColour* colour = nullptr);
   void set_busy(bool busy);
@@ -114,7 +115,8 @@ class AppFrame : public wxFrame {
   void update_shell_ui();
   bool shell_takes_automation(const std::string& server_id = {}) const;
   void settle_shell_after_run();
-  void show_journal();
+  void show_journal(const std::string& entry_id = {});
+  void refresh_output_context(bool shell);
   void show_help(const std::string& tab = {});
   void check_updates_interactive();
   void check_updates_async(bool interactive);
@@ -160,6 +162,7 @@ class AppFrame : public wxFrame {
   std::map<std::string, std::string> remote_cwd_;
   std::map<std::string, CommandRunStats> command_stats_;
   std::map<std::string, CommandRunStats> bundle_stats_;
+  std::map<std::string, BundleAttempt> bundle_attempts_;
   bool busy_ = false;
   std::string busy_server_id_;
   bool closing_for_install_ = false;
@@ -228,6 +231,13 @@ class AppFrame : public wxFrame {
   /// −1 — черновик в поле; иначе индекс в векторе истории (0 = самая старая).
   int quick_hist_pos_ = -1;
   std::string quick_draft_;
+  JournalEntry active_output_entry_;
+  JournalEntry output_entry_;
+  std::map<std::string, JournalEntry> shell_output_entries_;
+  wxStaticText* output_context_{};
+  wxStaticText* shell_context_{};
+  RoundButton* output_details_{};
+  RoundButton* shell_details_{};
   wxStaticText* cwd_label_{};
   RoundButton* cwd_reset_{};
   RoundButton* run_btn_{};

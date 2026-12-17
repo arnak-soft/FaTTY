@@ -68,6 +68,7 @@ class BackupWindow : public wxPanel {
   RoundButton* edit_btn_{};
   RoundButton* delete_btn_{};
   wxStaticText* cron_status_{};
+  wxStaticText* cron_result_hint_{};
   RoundButton* cron_retry_btn_{};
   std::optional<std::pair<std::string, CronAction>> cron_retry_;
   bool maintenance_busy_ = false;

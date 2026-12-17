@@ -56,6 +56,7 @@ class SFTPSession {
   void connect(const Server& server, const std::string& start_path = ".");
   void close();
   void cancel_transfer();
+  bool connection_lost() const;
   void prepare_transfer() { cancel_ = false; }
   std::vector<RemoteEntry> listdir();
   void enter(const std::string& path);
