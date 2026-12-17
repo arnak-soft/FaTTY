@@ -462,21 +462,19 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   backup_note->SetForegroundColour(Theme::muted());
   backup_note->Wrap(FromDIP(480));
   auto* open_backups = make_button(data, L"Открыть папку копий", BtnIcon::Folder);
-  export_secrets_ = new ThemedCheckBox(data, wxID_ANY, L"Экспорт: включить пароли (открытым текстом)");
-  export_settings_ = new ThemedCheckBox(data, wxID_ANY, L"Экспорт: включить настройки");
-  export_settings_->SetValue(true);
-  import_settings_ = new ThemedCheckBox(data, wxID_ANY, L"Импорт: применять настройки");
-  import_settings_->SetValue(true);
+  auto* io_note = new wxStaticText(
+      data, wxID_ANY, L"Экспорт и импорт открывают окно выбора: какие VPS и настройки попадут в файл / из файла.");
+  io_note->SetName(L"muted");
+  io_note->SetForegroundColour(Theme::muted());
+  io_note->Wrap(FromDIP(480));
   auto* exp = make_button(data, L"Экспорт…", BtnIcon::Export);
   auto* imp = make_button(data, L"Импорт…", BtnIcon::Import);
   dsz->Add(open_dir, 0, wxALL, 8);
   dsz->Add(backup_, 0, wxALL, 8);
   dsz->Add(backup_note, 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);
   dsz->Add(open_backups, 0, wxALL, 8);
-  dsz->Add(export_secrets_, 0, wxALL, 8);
-  dsz->Add(export_settings_, 0, wxALL, 8);
+  dsz->Add(io_note, 0, wxLEFT | wxRIGHT | wxTOP, 8);
   dsz->Add(exp, 0, wxALL, 8);
-  dsz->Add(import_settings_, 0, wxALL, 8);
   dsz->Add(imp, 0, wxALL, 8);
   data->SetSizer(dsz);
   nb->AddPage(data, L"Данные");
@@ -494,7 +492,8 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   lock_min_row->Add(new wxStaticText(sec, wxID_ANY, L"Минут блокировки"), 0, wxALIGN_CENTER_VERTICAL);
   lockout_minutes_ = new wxTextCtrl(sec, wxID_ANY, std::to_wstring(st.master_password_lockout_minutes));
   lock_min_row->Add(lockout_minutes_, 0, wxLEFT, 8);
-  auto* chpw = make_button(sec, L"Сменить мастер-пароль…", BtnIcon::Key);
+  auto* chpw = make_button(
+      sec, config_.has_vault ? L"Сменить мастер-пароль…" : L"Задать мастер-пароль…", BtnIcon::Key);
   ssz->Add(short_pw_, 0, wxALL, 8);
   ssz->Add(arow, 0, wxALL, 8);
   ssz->Add(lock_min_row, 0, wxALL, 8);
@@ -552,18 +551,15 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   open_dir->Bind(wxEVT_BUTTON, [](wxCommandEvent&) { open_directory(app_dir()); });
   open_backups->Bind(wxEVT_BUTTON, [](wxCommandEvent&) { open_directory(backups_dir()); });
   exp->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-    if (export_secrets_->GetValue() &&
-        !ask_confirm(this, L"Экспорт", L"Пароли VPS попадут в файл открытым текстом.", L"Экспортировать с паролями",
-                     false)) {
-      return;
-    }
+    const ExportChoice opt = ask_export_options(this, config_);
+    if (!opt.accepted) return;
     const auto export_name =
         wxString::FromUTF8("fatty-backup-" + format_unix_filename_stamp() + ".json");
     wxFileDialog dlg(this, L"Экспорт FaTTY", L"", export_name, L"JSON|*.json", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
     if (dlg.ShowModal() != wxID_OK) return;
     try {
-      write_export(std::filesystem::path(dlg.GetPath().utf8_string()), config_, export_secrets_->GetValue(),
-                   export_settings_->GetValue());
+      write_export(std::filesystem::path(dlg.GetPath().utf8_string()), config_, opt.secrets, opt.settings,
+                   opt.server_ids);
       wxMessageBox(L"Сохранено.", L"Экспорт", wxOK | wxICON_INFORMATION, this);
     } catch (const std::exception& exc) {
       wxMessageBox(wxString::FromUTF8(exc.what()), L"Экспорт", wxOK | wxICON_ERROR, this);
@@ -572,12 +568,17 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   imp->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     wxFileDialog dlg(this, L"Импорт FaTTY", L"", L"", L"JSON|*.json", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
     if (dlg.ShowModal() != wxID_OK) return;
-    const ImportApply picked = ask_import_mode(this, wxFileName(dlg.GetPath()).GetFullName());
-    if (picked == ImportApply::Cancel) return;
-    std::string mode = picked == ImportApply::Merge ? "merge" : "replace";
     try {
       auto data = read_export(std::filesystem::path(dlg.GetPath().utf8_string()));
-      auto result = import_into_config(config_, data, mode, import_settings_->GetValue());
+      const auto preview = list_export_servers(data);
+      const bool has_settings = data.contains("settings") && data["settings"].is_object();
+      const ImportChoice opt =
+          ask_import_options(this, wxFileName(dlg.GetPath()).GetFullName(), preview, has_settings);
+      if (!opt.accepted || opt.mode == ImportApply::Cancel) return;
+      auto filtered = filter_export_servers(std::move(data), opt.servers);
+      if (!opt.settings) filtered.erase("settings");
+      const char* mode = opt.mode == ImportApply::Merge ? "merge" : "replace";
+      auto result = import_into_config(config_, filtered, mode, opt.settings);
       extra_programs_ = config_.settings.extra_programs;
       refresh_extra_list();
       putty_->SetValue(wxString::FromUTF8(config_.settings.putty_path));
@@ -585,7 +586,8 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
       ssh_->SetValue(wxString::FromUTF8(config_.settings.ssh_path));
       if (on_apply_) on_apply_();
       if (on_import_done_) on_import_done_();
-      wxMessageBox(wxString::FromUTF8(format_import_summary(result, mode)), L"Импорт", wxOK | wxICON_INFORMATION, this);
+      wxMessageBox(wxString::FromUTF8(format_import_summary(result, mode)), L"Импорт", wxOK | wxICON_INFORMATION,
+                   this);
     } catch (const std::exception& exc) {
       wxMessageBox(wxString::FromUTF8(exc.what()), L"Импорт", wxOK | wxICON_ERROR, this);
     }

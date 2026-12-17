@@ -49,6 +49,24 @@ void test_checklist() {
   expect(exported["groups"].is_array() && exported["groups"].size() == 1, "export writes groups");
   expect(exported["bundles"].is_array() && exported["bundles"].size() == 1, "export writes bundles");
 
+  auto other = Server::make_new();
+  other.name = "other";
+  other.host = "1.1.1.1";
+  cfg.servers.push_back(other);
+  const auto one_path = dir / "one.json";
+  write_export(one_path, cfg, false, false, {s.id});
+  auto one = read_export(one_path);
+  expect(one["servers"].size() == 1, "export filter one server");
+  expect(one["servers"][0].value("host", "") == "8.8.8.8", "export filter keeps host");
+  expect(one["commands"].size() == 2, "export filter keeps commands");
+  auto listed = list_export_servers(exported);
+  expect(listed.size() == 1, "list_export_servers");
+  expect(listed[0].command_count == 2, "list_export_servers commands");
+  auto filtered = filter_export_servers(exported, {});
+  expect(filtered["servers"].empty(), "filter can drop all servers");
+  filtered = filter_export_servers(exported, {{"vps", "8.8.8.8"}});
+  expect(filtered["servers"].size() == 1, "filter keeps selected");
+
   Config merged;
   merged.servers = cfg.servers;
   merged.commands = cfg.commands;

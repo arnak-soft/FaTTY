@@ -58,6 +58,7 @@ set(FATTY_CORE_SOURCES
   src/core/remote_text.cpp
   src/app/version.cpp
   src/app/whats_new.cpp
+  src/app/quirks.cpp
 )
 
 set(FATTY_NET_SOURCES
@@ -77,6 +78,8 @@ set(FATTY_UI_SOURCES
   src/ui/layout.cpp
   src/ui/widgets.cpp
   src/ui/dialogs.cpp
+  src/ui/todo_dialog.cpp
+  src/ui/about_dialog.cpp
   src/ui/settings_dialog.cpp
   src/ui/files_window.cpp
   src/ui/file_editor_dialog.cpp
@@ -109,7 +112,7 @@ target_link_libraries(fatty_core PUBLIC
   nlohmann_json::nlohmann_json
 )
 if(WIN32)
-  target_link_libraries(fatty_core PUBLIC crypt32 rpcrt4 shell32 ole32)
+  target_link_libraries(fatty_core PUBLIC crypt32 rpcrt4 shell32 ole32 credui advapi32)
 endif()
 
 add_library(fatty_net STATIC ${FATTY_NET_SOURCES})

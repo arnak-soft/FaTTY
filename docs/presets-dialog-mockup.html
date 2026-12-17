@@ -1,0 +1,813 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>FaTTY — мокап окна пресетов</title>
+<style>
+  :root {
+    --bg: #161b22;
+    --chrome: #1c222b;
+    --elevated: #1d232c;
+    --btn: #2a313c;
+    --text: #d9dee5;
+    --bright: #f2f5f8;
+    --muted: #8b949e;
+    --accent: #2f81f7;
+    --select: #1f3a5f;
+    --ok: #3fb950;
+    --err: #f85149;
+    --warn: #d29922;
+    --terminal: #0d1117;
+    --border: #303845;
+    --hover: #323c4a;
+    --radius: 8px;
+    --font: "Segoe UI", system-ui, sans-serif;
+    --mono: "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 13px/1.4 var(--font);
+    color: var(--text);
+    background: #0d1117;
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+  }
+  .bar {
+    flex: 0 0 auto;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    padding: 12px 16px;
+    background: var(--chrome);
+    border-bottom: 1px solid var(--border);
+  }
+  .bar h1 { margin: 0; font-size: 14px; font-weight: 600; color: var(--bright); }
+  .bar .desc { color: var(--muted); font-size: 12px; margin-left: auto; max-width: 55%; }
+  .stage {
+    flex: 1; min-height: 0; padding: 16px;
+    display: flex; gap: 16px; align-items: stretch; justify-content: center;
+  }
+  .dialog {
+    width: min(980px, 100%);
+    height: min(680px, 100%);
+    display: flex; flex-direction: column;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: 0 12px 40px rgba(0,0,0,.45);
+  }
+  .notes {
+    width: min(320px, 100%);
+    background: var(--chrome);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.45;
+    overflow: auto;
+  }
+  .notes h2 { margin: 0 0 8px; font-size: 13px; color: var(--bright); }
+  .notes h3 { margin: 14px 0 6px; font-size: 12px; color: var(--bright); }
+  .notes ul { margin: 0; padding-left: 18px; }
+  .notes li { margin-bottom: 6px; }
+  .notes .tag {
+    display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted); margin-right: 4px;
+  }
+  .notes .tag.in { border-color: rgba(47,129,247,.45); color: #79c0ff; }
+  .notes .tag.later { border-color: rgba(210,153,34,.4); color: var(--warn); }
+
+  .titlebar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 12px; background: var(--chrome);
+    border-bottom: 1px solid var(--border); color: var(--muted); font-size: 12px;
+    flex: 0 0 auto;
+  }
+  .dots { display: flex; gap: 6px; }
+  .dots i { width: 10px; height: 10px; border-radius: 50%; display: block; background: var(--btn); }
+  .dots i:nth-child(1) { background: #f85149; }
+  .dots i:nth-child(2) { background: #d29922; }
+  .dots i:nth-child(3) { background: #3fb950; }
+  .titlebar .ttl { color: var(--bright); font-weight: 600; margin-left: 4px; }
+  .badge {
+    margin-left: auto; font-size: 11px; color: var(--muted);
+    background: var(--elevated); border: 1px solid var(--border);
+    border-radius: 999px; padding: 2px 8px;
+  }
+
+  .body {
+    flex: 1; min-height: 0; display: flex; flex-direction: column;
+    padding: 12px; gap: 10px;
+  }
+
+  .params {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; flex: 0 0 auto;
+  }
+  .target {
+    display: grid; grid-template-columns: 1.2fr 1fr auto; gap: 10px; align-items: end;
+    flex: 0 0 auto;
+  }
+  .field label {
+    display: block; font-size: 11px; color: var(--muted); margin-bottom: 4px;
+  }
+  .field input, .field select, .field textarea {
+    width: 100%; background: var(--elevated); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 7px 10px; color: var(--bright); font: inherit;
+  }
+  .field input:focus, .field select:focus, .field textarea:focus {
+    outline: 1px solid var(--accent); border-color: var(--accent);
+  }
+  .field textarea {
+    font-family: var(--mono); font-size: 12px; resize: vertical; min-height: 72px;
+  }
+  .field select option { background: var(--elevated); }
+
+  .filters { display: flex; gap: 6px; flex: 0 0 auto; flex-wrap: wrap; align-items: center; }
+  .chip {
+    appearance: none; border: 1px solid var(--border); background: var(--btn);
+    color: var(--text); border-radius: 999px; padding: 4px 10px; cursor: pointer; font: inherit;
+  }
+  .chip:hover { background: var(--hover); }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .filters .spacer { flex: 1; }
+  .link {
+    appearance: none; border: 0; background: transparent; color: var(--accent);
+    cursor: pointer; font: inherit; font-size: 12px; padding: 0;
+  }
+  .link:hover { text-decoration: underline; }
+
+  .split {
+    flex: 1; min-height: 0;
+    display: grid; grid-template-columns: 1.25fr 0.75fr; gap: 10px;
+  }
+  .panel {
+    min-height: 0; display: flex; flex-direction: column;
+    background: var(--chrome); border: 1px solid var(--border); border-radius: var(--radius);
+    overflow: hidden;
+  }
+  .panel-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 10px; border-bottom: 1px solid var(--border); flex: 0 0 auto;
+  }
+  .panel-head .section {
+    font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+  }
+  .panel-head .links { margin-left: auto; display: flex; gap: 8px; }
+
+  .list { flex: 1; min-height: 0; overflow: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .row {
+    display: grid;
+    grid-template-columns: 22px 1fr auto;
+    gap: 8px; align-items: center;
+    padding: 7px 8px 7px 10px;
+    border-radius: var(--radius); border: 1px solid transparent; cursor: pointer;
+  }
+  .row:hover { background: var(--hover); }
+  .row.active { background: var(--select); border-color: rgba(47,129,247,.35); }
+  .row .name { color: var(--bright); font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .row .meta { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  .row input[type=checkbox] { margin: 0; accent-color: var(--accent); }
+  .pill {
+    font-size: 10px; font-weight: 500; padding: 1px 6px; border-radius: 999px;
+    border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.exists { border-color: rgba(210,153,34,.45); color: var(--warn); }
+  .pill.cat { border-color: rgba(47,129,247,.3); color: #9ecbff; }
+  .row-add {
+    appearance: none; border: 1px solid var(--border); background: var(--btn);
+    color: var(--bright); border-radius: var(--radius); padding: 5px 10px;
+    cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap;
+  }
+  .row-add:hover { background: var(--hover); border-color: var(--accent); }
+  .row-add.done { color: var(--ok); border-color: rgba(63,185,80,.4); }
+
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 10px;
+    border-top: 1px solid var(--border); flex: 0 0 auto;
+  }
+  .btn {
+    appearance: none; border: 0; background: var(--btn); color: var(--bright);
+    border-radius: var(--radius); padding: 6px 10px; cursor: pointer; font: inherit;
+  }
+  .btn:hover { background: var(--hover); }
+  .btn.accent { background: var(--accent); color: #fff; }
+  .btn.ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+
+  .preview {
+    flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px;
+    padding: 12px; overflow: auto;
+  }
+  .kv { display: grid; grid-template-columns: 78px 1fr; gap: 6px 10px; align-items: start; }
+  .kv .k { color: var(--muted); font-size: 11px; padding-top: 2px; }
+  .kv .v {
+    font-family: var(--mono); font-size: 12px; color: var(--bright);
+    background: var(--terminal); border: 1px solid var(--border);
+    border-radius: var(--radius); padding: 8px 10px;
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .hint { color: var(--muted); font-size: 11px; }
+  code { font-family: var(--mono); font-size: 11px; color: #79c0ff; }
+
+  .footer {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 10px; padding-top: 2px;
+  }
+  .status { color: var(--muted); font-size: 12px; }
+  .status.ok { color: var(--ok); }
+  .footer .spacer { flex: 1; }
+
+  .modal-bg {
+    position: fixed; inset: 0; background: rgba(0,0,0,.55);
+    display: none; align-items: center; justify-content: center; padding: 20px; z-index: 20;
+  }
+  .modal-bg.show { display: flex; }
+  .modal {
+    width: min(560px, 100%); background: var(--bg); border: 1px solid var(--border);
+    border-radius: 10px; box-shadow: 0 16px 48px rgba(0,0,0,.5);
+    display: flex; flex-direction: column; max-height: 90vh;
+  }
+  .modal .form { padding: 14px; display: flex; flex-direction: column; gap: 10px; overflow: auto; }
+  .modal .form .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .check { display: flex; align-items: center; gap: 8px; color: var(--text); }
+  .modal .actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 14px 14px; }
+  .ph { color: var(--muted); font-size: 11px; margin-top: -4px; }
+
+  @media (max-width: 1100px) {
+    .stage { flex-direction: column; }
+    .notes { width: 100%; max-height: 220px; }
+  }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <h1>FaTTY — мокап пресетов</h1>
+    <div class="desc">Клик по «Добавить» в строке — сразу в выбранную группу. Справа — идеи контролов под VPS/группы.</div>
+  </div>
+
+  <div class="stage">
+    <div class="dialog" role="dialog" aria-label="Пресеты">
+      <div class="titlebar">
+        <div class="dots"><i></i><i></i><i></i></div>
+        <span class="ttl">Пресеты — My VPS</span>
+        <span class="badge" id="vpsBadge">параметры для этого VPS</span>
+      </div>
+      <div class="body">
+        <div class="params">
+          <div class="field">
+            <label for="app">Каталог приложения</label>
+            <input id="app" value="/var/www/app" />
+          </div>
+          <div class="field">
+            <label for="branch">Ветка git</label>
+            <input id="branch" value="main" />
+          </div>
+          <div class="field">
+            <label for="pm2">Процесс pm2</label>
+            <input id="pm2" value="app" />
+          </div>
+        </div>
+
+        <div class="target">
+          <div class="field">
+            <label for="group">Группа назначения</label>
+            <select id="group">
+              <option value="deploy">Деплой</option>
+              <option value="ops">Обслуживание</option>
+              <option value="">Без группы</option>
+              <option value="__new__">+ Новая группа…</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="dup">Если имя уже есть</label>
+            <select id="dup">
+              <option value="skip">Пропустить</option>
+              <option value="update">Обновить команду</option>
+              <option value="copy">Добавить как «… (2)»</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>&nbsp;</label>
+            <label class="check" style="padding:7px 0">
+              <input type="checkbox" id="useGroupCwd" />
+              Каталог группы, если задан
+            </label>
+          </div>
+        </div>
+
+        <div class="filters">
+          <button type="button" class="chip on" data-filter="all">Все</button>
+          <button type="button" class="chip" data-filter="deploy">Деплой</button>
+          <button type="button" class="chip" data-filter="server">Сервер</button>
+          <span class="spacer"></span>
+          <button type="button" class="link" id="selAll">Выбрать все</button>
+          <button type="button" class="link" id="selNone">Снять</button>
+        </div>
+
+        <div class="split">
+          <div class="panel">
+            <div class="panel-head">
+              <span class="section">Библиотека</span>
+              <div class="links"><span class="hint" id="countHint"></span></div>
+            </div>
+            <div class="list" id="list"></div>
+            <div class="toolbar">
+              <button type="button" class="btn" id="addPreset">Новый шаблон</button>
+              <button type="button" class="btn" id="editPreset">Изменить</button>
+              <button type="button" class="btn" id="dupPreset">Дублировать</button>
+              <button type="button" class="btn" id="delPreset">Удалить</button>
+              <button type="button" class="btn ghost" id="upPreset">↑</button>
+              <button type="button" class="btn ghost" id="downPreset">↓</button>
+              <button type="button" class="btn ghost" id="resetBuiltin" title="Заменить библиотеку встроенным набором">Сбросить к встроенным</button>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head"><span class="section">Превью</span></div>
+            <div class="preview" id="preview"></div>
+          </div>
+        </div>
+
+        <div class="footer">
+          <span class="status" id="status">Одиночное «Добавить» не закрывает окно — можно накидать по одному.</span>
+          <span class="spacer"></span>
+          <button type="button" class="btn ghost" id="cancel">Закрыть</button>
+          <button type="button" class="btn accent" id="apply">Добавить выбранные</button>
+        </div>
+      </div>
+    </div>
+
+    <aside class="notes">
+      <h2>Контролы под VPS / группы</h2>
+      <p>Что уже в мокапе и что стоит заложить в реализацию.</p>
+
+      <h3>В первой версии</h3>
+      <ul>
+        <li><span class="tag in">in</span><b>Добавить</b> в каждой строке — в текущую группу назначения, окно остаётся открытым.</li>
+        <li><span class="tag in">in</span><b>Группа назначения</b> — текущая вкладка по умолчанию, «Без группы», «+ Новая…».</li>
+        <li><span class="tag in">in</span><b>Если имя уже есть</b> — пропустить / обновить / копия с суффиксом.</li>
+        <li><span class="tag in">in</span>Метка <b>уже есть</b> на строке, если на этом VPS есть команда с тем же именем.</li>
+        <li><span class="tag in">in</span>Фильтр <b>Все / Деплой / Сервер</b> (категория шаблона).</li>
+        <li><span class="tag in">in</span><b>Каталог группы</b> — если у группы задан working_dir, можно не дублировать cwd в команде.</li>
+        <li><span class="tag in">in</span>Параметры app/branch/pm2 <b>на Server</b>, не глобальные.</li>
+        <li><span class="tag in">in</span><b>Сбросить к встроенным</b> — подтверждение, затем библиотека = builtin seed (свои правки пропадут).</li>
+      </ul>
+
+      <h3>Полезно следом</h3>
+      <ul>
+        <li><span class="tag later">later</span>Предлагаемая группа по категории: deploy → «Деплой», server → «Обслуживание» (создать, если нет).</li>
+        <li><span class="tag later">later</span>Плейсхолдер <code>{group_cwd}</code> и/или «наследовать каталог группы» в шаблоне.</li>
+        <li><span class="tag later">later</span>«Добавить на другие VPS…» — мультивыбор серверов с их app/branch/pm2.</li>
+        <li><span class="tag later">later</span>Избранные / порядок по умолчанию отмеченных чекбоксов на VPS.</li>
+      </ul>
+
+      <h3>Не раздувать</h3>
+      <ul>
+        <li>Отдельный «менеджер пресетов» вне диалога — пока лишнее.</li>
+        <li>Полноценный скриптовый язык вместо трёх плейсхолдеров.</li>
+      </ul>
+    </aside>
+  </div>
+
+  <div class="modal-bg" id="editor">
+    <div class="modal">
+      <div class="titlebar">
+        <div class="dots"><i></i><i></i><i></i></div>
+        <span class="ttl" id="editorTitle">Пресет</span>
+      </div>
+      <div class="form">
+        <div class="grid2">
+          <div class="field">
+            <label for="eName">Имя</label>
+            <input id="eName" />
+          </div>
+          <div class="field">
+            <label for="eCat">Категория</label>
+            <select id="eCat">
+              <option value="deploy">Деплой</option>
+              <option value="server">Сервер</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="eComment">Комментарий</label>
+          <input id="eComment" />
+        </div>
+        <div class="field">
+          <label for="eCmd">Команда</label>
+          <textarea id="eCmd"></textarea>
+          <div class="ph">Плейсхолдеры: <code>{app}</code> <code>{branch}</code> <code>{pm2}</code></div>
+        </div>
+        <div class="grid2">
+          <div class="field">
+            <label for="eCwd">Каталог</label>
+            <input id="eCwd" placeholder="{app} или пусто" />
+          </div>
+          <div class="field">
+            <label for="eTimeout">Таймаут, сек</label>
+            <input id="eTimeout" type="number" min="1" value="180" />
+          </div>
+        </div>
+        <label class="check"><input type="checkbox" id="eLogin" checked /> Login shell</label>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn ghost" id="editorCancel">Отмена</button>
+        <button type="button" class="btn accent" id="editorSave">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+const seed = [
+  { id: "1", name: "Deploy", comment: "git pull и перезапуск pm2", category: "deploy",
+    command: "git pull origin {branch} && pm2 restart {pm2}", working_dir: "{app}", timeout_sec: 300, login_shell: true },
+  { id: "2", name: "Git pull", comment: "подтянуть ветку без перезапуска", category: "deploy",
+    command: "git pull origin {branch}", working_dir: "{app}", timeout_sec: 180, login_shell: true },
+  { id: "3", name: "PM2 restart", comment: "перезапустить процесс", category: "deploy",
+    command: "pm2 restart {pm2}", working_dir: "{app}", timeout_sec: 60, login_shell: true },
+  { id: "4", name: "PM2 status", comment: "список процессов", category: "deploy",
+    command: "pm2 status", working_dir: "{app}", timeout_sec: 30, login_shell: true },
+  { id: "5", name: "PM2 logs", comment: "последние 120 строк, без follow", category: "deploy",
+    command: "pm2 logs {pm2} --lines 120 --nostream", working_dir: "{app}", timeout_sec: 30, login_shell: true },
+  { id: "6", name: "Git status", comment: "ветка и последние коммиты", category: "deploy",
+    command: "git status -sb && echo && git log -8 --oneline", working_dir: "{app}", timeout_sec: 30, login_shell: true },
+  { id: "7", name: "Состояние сервера", comment: "диск, память, uptime", category: "server",
+    command: "hostname; date; uptime; echo; df -hT; echo; free -h", working_dir: "", timeout_sec: 30, login_shell: true },
+  { id: "8", name: "Nginx reload", comment: "проверка конфига и reload", category: "server",
+    command: "nginx -t && (systemctl reload nginx || service nginx reload)", working_dir: "", timeout_sec: 30, login_shell: true },
+  { id: "9", name: "Nginx status", comment: "статус сервиса", category: "server",
+    command: "systemctl status nginx --no-pager -l || service nginx status", working_dir: "", timeout_sec: 30, login_shell: true },
+];
+
+/** Имена команд, уже лежащих на этом VPS (мок). */
+const existingNames = new Set(["Deploy", "Nginx status"]);
+/** Каталоги групп (мок). */
+const groupCwds = { deploy: "/var/www/app", ops: "", "": "" };
+
+let presets = seed.map(p => ({ ...p, checked: true }));
+let activeId = presets[0].id;
+let filter = "all";
+let editMode = null;
+let uid = 100;
+let groups = [
+  { id: "deploy", name: "Деплой" },
+  { id: "ops", name: "Обслуживание" },
+  { id: "", name: "Без группы" },
+];
+
+const $ = (id) => document.getElementById(id);
+
+function params() {
+  return {
+    app: $("app").value.trim() || "/var/www/app",
+    branch: $("branch").value.trim() || "main",
+    pm2: $("pm2").value.trim() || "app",
+  };
+}
+
+function expand(tpl, p) {
+  return String(tpl || "")
+    .replaceAll("{app}", p.app)
+    .replaceAll("{branch}", p.branch)
+    .replaceAll("{pm2}", p.pm2);
+}
+
+function active() {
+  return presets.find(p => p.id === activeId) || null;
+}
+
+function visiblePresets() {
+  return presets.filter(p => filter === "all" || p.category === filter);
+}
+
+function setStatus(text, ok) {
+  const el = $("status");
+  el.textContent = text;
+  el.className = "status" + (ok ? " ok" : "");
+}
+
+function groupLabel() {
+  const id = $("group").value;
+  if (id === "__new__") return "(новая)";
+  const g = groups.find(x => x.id === id);
+  return g ? g.name : "Без группы";
+}
+
+function resolveCwd(preset) {
+  const v = params();
+  const gid = $("group").value === "__new__" ? "" : $("group").value;
+  const groupCwd = groupCwds[gid] || "";
+  if ($("useGroupCwd").checked && groupCwd) return groupCwd;
+  return expand(preset.working_dir, v);
+}
+
+function uniqueName(base) {
+  if (!existingNames.has(base)) return base;
+  let n = 2;
+  while (existingNames.has(`${base} (${n})`)) n++;
+  return `${base} (${n})`;
+}
+
+function addOne(preset, { flashBtn } = {}) {
+  const policy = $("dup").value;
+  const exists = existingNames.has(preset.name);
+  let action = "added";
+  let finalName = preset.name;
+
+  if (exists && policy === "skip") {
+    setStatus(`Пропущено «${preset.name}» — уже есть на VPS`, false);
+    return false;
+  }
+  if (exists && policy === "update") {
+    action = "updated";
+  } else if (exists && policy === "copy") {
+    finalName = uniqueName(preset.name);
+    existingNames.add(finalName);
+    action = "copied";
+  } else {
+    existingNames.add(finalName);
+  }
+
+  const cwd = resolveCwd(preset);
+  const cmd = expand(preset.command, params());
+  const msg = action === "updated"
+    ? `Обновлена «${finalName}» → группа «${groupLabel()}»`
+    : action === "copied"
+      ? `Добавлена «${finalName}» → «${groupLabel()}»`
+      : `Добавлена «${finalName}» → «${groupLabel()}»` + (cwd ? ` · ${cwd}` : "");
+  setStatus(msg + (action !== "updated" ? "" : ` · ${cmd.slice(0, 40)}…`), true);
+
+  if (flashBtn) {
+    flashBtn.classList.add("done");
+    flashBtn.textContent = action === "updated" ? "Обновлено" : "Добавлено";
+    setTimeout(() => {
+      flashBtn.classList.remove("done");
+      flashBtn.textContent = "Добавить";
+    }, 1200);
+  }
+  renderList();
+  renderPreview();
+  return true;
+}
+
+function renderList() {
+  const list = $("list");
+  list.innerHTML = "";
+  const vis = visiblePresets();
+  $("countHint").textContent = `${vis.length} из ${presets.length}`;
+  vis.forEach(p => {
+    const exists = existingNames.has(p.name);
+    const row = document.createElement("div");
+    row.className = "row" + (p.id === activeId ? " active" : "");
+    row.innerHTML = `
+      <input type="checkbox" ${p.checked ? "checked" : ""} aria-label="Выбрать ${p.name}" />
+      <div>
+        <div class="name"></div>
+        <div class="meta"></div>
+      </div>
+      <button type="button" class="row-add">Добавить</button>`;
+    const nameEl = row.querySelector(".name");
+    nameEl.appendChild(document.createTextNode(p.name + " "));
+    const cat = document.createElement("span");
+    cat.className = "pill cat";
+    cat.textContent = p.category === "deploy" ? "deploy" : "server";
+    nameEl.appendChild(cat);
+    if (exists) {
+      const ex = document.createElement("span");
+      ex.className = "pill exists";
+      ex.textContent = "уже есть";
+      nameEl.appendChild(ex);
+    }
+    row.querySelector(".meta").textContent = p.comment || p.command;
+    const cb = row.querySelector("input");
+    cb.addEventListener("click", e => e.stopPropagation());
+    cb.addEventListener("change", () => { p.checked = cb.checked; });
+    const addBtn = row.querySelector(".row-add");
+    addBtn.addEventListener("click", e => {
+      e.stopPropagation();
+      activeId = p.id;
+      addOne(p, { flashBtn: addBtn });
+    });
+    row.addEventListener("click", () => {
+      activeId = p.id;
+      renderList();
+      renderPreview();
+    });
+    list.appendChild(row);
+  });
+}
+
+function renderPreview() {
+  const p = active();
+  const box = $("preview");
+  if (!p) {
+    box.innerHTML = `<div class="hint">Библиотека пуста.</div>`;
+    return;
+  }
+  const v = params();
+  const cwd = resolveCwd(p);
+  const cmd = expand(p.command, v);
+  const exists = existingNames.has(p.name);
+  box.innerHTML = `
+    <div class="kv">
+      <div class="k">Имя</div><div class="v">${escapeHtml(p.name)}${exists ? "  · уже на VPS" : ""}</div>
+      <div class="k">Группа</div><div class="v">${escapeHtml(groupLabel())}</div>
+      <div class="k">Каталог</div><div class="v">${escapeHtml(cwd || "(не задан)")}</div>
+      <div class="k">Команда</div><div class="v">${escapeHtml(cmd)}</div>
+      <div class="k">Таймаут</div><div class="v">${p.timeout_sec} сек · login=${p.login_shell ? "да" : "нет"}</div>
+    </div>
+    <div class="hint">Шаблон: <code>${escapeHtml(p.command)}</code></div>`;
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function rebuildGroupSelect(keep) {
+  const sel = $("group");
+  const cur = keep ?? sel.value;
+  sel.innerHTML = "";
+  groups.forEach(g => {
+    const o = document.createElement("option");
+    o.value = g.id;
+    o.textContent = g.name;
+    sel.appendChild(o);
+  });
+  const neu = document.createElement("option");
+  neu.value = "__new__";
+  neu.textContent = "+ Новая группа…";
+  sel.appendChild(neu);
+  if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+}
+
+function openEditor(mode, preset) {
+  editMode = { mode, id: preset?.id };
+  $("editorTitle").textContent = mode === "add" ? "Новый шаблон" : "Изменить шаблон";
+  $("eName").value = preset?.name || "";
+  $("eCat").value = preset?.category || "deploy";
+  $("eComment").value = preset?.comment || "";
+  $("eCmd").value = preset?.command || "git pull origin {branch}";
+  $("eCwd").value = preset?.working_dir ?? "{app}";
+  $("eTimeout").value = preset?.timeout_sec ?? 180;
+  $("eLogin").checked = preset?.login_shell !== false;
+  $("editor").classList.add("show");
+  $("eName").focus();
+}
+function closeEditor() {
+  $("editor").classList.remove("show");
+  editMode = null;
+}
+
+function moveActive(delta) {
+  const i = presets.findIndex(p => p.id === activeId);
+  if (i < 0) return;
+  const j = i + delta;
+  if (j < 0 || j >= presets.length) return;
+  [presets[i], presets[j]] = [presets[j], presets[i]];
+  renderList();
+}
+
+$("app").addEventListener("input", renderPreview);
+$("branch").addEventListener("input", renderPreview);
+$("pm2").addEventListener("input", renderPreview);
+$("group").addEventListener("change", () => {
+  if ($("group").value === "__new__") {
+    const name = prompt("Имя новой группы:", "Деплой");
+    if (!name || !name.trim()) {
+      $("group").value = groups[0]?.id ?? "";
+      renderPreview();
+      return;
+    }
+    const id = "g" + (++uid);
+    const emptyIdx = groups.findIndex(g => g.id === "");
+    const entry = { id, name: name.trim() };
+    if (emptyIdx >= 0) groups.splice(emptyIdx, 0, entry);
+    else groups.push(entry);
+    groupCwds[id] = "";
+    rebuildGroupSelect(id);
+    setStatus(`Группа «${name.trim()}» создана (мок)`, true);
+  }
+  renderPreview();
+});
+$("dup").addEventListener("change", renderPreview);
+$("useGroupCwd").addEventListener("change", renderPreview);
+
+document.querySelectorAll(".chip").forEach(chip => {
+  chip.addEventListener("click", () => {
+    document.querySelectorAll(".chip").forEach(c => c.classList.remove("on"));
+    chip.classList.add("on");
+    filter = chip.dataset.filter;
+    const vis = visiblePresets();
+    if (!vis.find(p => p.id === activeId) && vis[0]) activeId = vis[0].id;
+    renderList();
+    renderPreview();
+  });
+});
+
+$("selAll").addEventListener("click", () => {
+  visiblePresets().forEach(p => p.checked = true);
+  renderList();
+});
+$("selNone").addEventListener("click", () => {
+  visiblePresets().forEach(p => p.checked = false);
+  renderList();
+});
+
+$("addPreset").addEventListener("click", () => openEditor("add", null));
+$("editPreset").addEventListener("click", () => { const p = active(); if (p) openEditor("edit", p); });
+$("dupPreset").addEventListener("click", () => {
+  const p = active();
+  if (!p) return;
+  const copy = { ...p, id: String(++uid), name: p.name + " (копия)", checked: true };
+  const i = presets.findIndex(x => x.id === activeId);
+  presets.splice(i + 1, 0, copy);
+  activeId = copy.id;
+  renderList();
+  renderPreview();
+});
+$("delPreset").addEventListener("click", () => {
+  const p = active();
+  if (!p) return;
+  if (!confirm(`Удалить шаблон «${p.name}»?`)) return;
+  const i = presets.findIndex(x => x.id === activeId);
+  presets.splice(i, 1);
+  activeId = presets[Math.min(i, presets.length - 1)]?.id || null;
+  renderList();
+  renderPreview();
+});
+$("resetBuiltin").addEventListener("click", () => {
+  if (!confirm("Заменить всю библиотеку встроенным набором?\nСвои шаблоны и правки будут удалены.")) return;
+  presets = seed.map(p => ({ ...p, checked: true }));
+  activeId = presets[0]?.id || null;
+  filter = "all";
+  document.querySelectorAll(".chip").forEach(c => c.classList.toggle("on", c.dataset.filter === "all"));
+  renderList();
+  renderPreview();
+  setStatus("Библиотека сброшена к встроенным", true);
+});
+$("upPreset").addEventListener("click", () => moveActive(-1));
+$("downPreset").addEventListener("click", () => moveActive(1));
+
+$("editorCancel").addEventListener("click", closeEditor);
+$("editor").addEventListener("click", e => { if (e.target === $("editor")) closeEditor(); });
+$("editorSave").addEventListener("click", () => {
+  const name = $("eName").value.trim();
+  if (!name) { alert("Укажите имя."); return; }
+  const data = {
+    name,
+    category: $("eCat").value,
+    comment: $("eComment").value.trim(),
+    command: $("eCmd").value,
+    working_dir: $("eCwd").value.trim(),
+    timeout_sec: Number($("eTimeout").value) || 180,
+    login_shell: $("eLogin").checked,
+    checked: true,
+  };
+  if (editMode?.mode === "edit") {
+    Object.assign(presets.find(x => x.id === editMode.id), data);
+  } else {
+    const p = { ...data, id: String(++uid) };
+    presets.push(p);
+    activeId = p.id;
+  }
+  closeEditor();
+  renderList();
+  renderPreview();
+});
+
+$("apply").addEventListener("click", () => {
+  const chosen = visiblePresets().filter(p => p.checked);
+  if (!chosen.length) { alert("Ничего не выбрано."); return; }
+  let added = 0, skipped = 0, updated = 0;
+  const policy = $("dup").value;
+  chosen.forEach(p => {
+    const exists = existingNames.has(p.name);
+    if (exists && policy === "skip") { skipped++; return; }
+    if (exists && policy === "update") { updated++; return; }
+    if (exists && policy === "copy") {
+      existingNames.add(uniqueName(p.name));
+      added++;
+      return;
+    }
+    existingNames.add(p.name);
+    added++;
+  });
+  setStatus(`Выбранные: добавлено ${added}, обновлено ${updated}, пропущено ${skipped} → «${groupLabel()}»`, true);
+  renderList();
+  renderPreview();
+});
+$("cancel").addEventListener("click", () => setStatus("Окно бы закрылось (мок)."));
+
+rebuildGroupSelect("deploy");
+renderList();
+renderPreview();
+</script>
+</body>
+</html>

@@ -111,12 +111,27 @@ class FattyApp : public wxApp {
     hide_splash();
     set_theme(config.settings.theme);
     set_mono_point_size(config.settings.terminal_font_pt);
-    MasterPasswordDialog dlg(nullptr, config, vault);
-    dlg.setup_layout(&config.settings, "master");
-    if (dlg.ShowModal() != wxID_OK || !dlg.ok || !vault.unlocked()) {
-      install_close_timer_.Stop();
-      shutdown_install_close_ipc();
-      return false;
+    if (config.has_vault || !config.settings.no_master_password) {
+      for (;;) {
+        vault = SessionVault{};
+        MasterPasswordDialog dlg(nullptr, config, vault);
+        dlg.setup_layout(&config.settings, "master");
+        const int rc = dlg.ShowModal();
+        if (rc == kIdMasterPasswordReset) {
+          set_theme(config.settings.theme);
+          set_mono_point_size(config.settings.terminal_font_pt);
+          continue;
+        }
+        if (rc == kIdMasterPasswordSkip && dlg.ok) {
+          break;
+        }
+        if (rc != wxID_OK || !dlg.ok || !vault.unlocked()) {
+          install_close_timer_.Stop();
+          shutdown_install_close_ipc();
+          return false;
+        }
+        break;
+      }
     }
     try {
       save_config(config, vault);

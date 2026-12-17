@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/health.hpp"
+#include "core/presets.hpp"
 #include "core/vault.hpp"
 
 #include <cstdint>
@@ -39,6 +40,12 @@ struct Server {
   std::string provider;
   /// Скрыт из основного списка; команды и настройки сохраняются.
   bool archived = false;
+  /// Каталог по умолчанию для вкладки «Общее» (команды без группы).
+  std::string general_working_dir;
+  /// Параметры деплоя для пресетов (пусто → `kDefault*`).
+  std::string app_dir;
+  std::string git_branch;
+  std::string pm2_name;
 
   static Server make_new();
   Server duplicate(const std::string& new_name) const;
@@ -167,8 +174,19 @@ struct BackupJob {
   BackupJob duplicate(const std::string& new_name = "") const;
 };
 
+struct TodoItem {
+  std::string id;
+  std::string text;
+  bool done = false;
+};
+
 struct AppSettings {
   bool confirm_before_run = true;
+  /// Локальные задачи (Справка → Задачи…); не привязаны к VPS.
+  std::vector<TodoItem> todos;
+  /// Счётчик успешных запусков (внутренние отметки UI).
+  int ok_run_tally = 0;
+  bool ok_run_100_seen = false;
   /// История разовой команды: отдельно на каждую вкладку групп (иначе только на VPS).
   bool quick_history_per_group = false;
   /// Ключ: id VPS или `idVPS\\x1fidГруппы`; значения — от старых к новым.
@@ -199,6 +217,8 @@ struct AppSettings {
   // После F5/связки активный Shell переходит в тот же каталог, что и команда.
   bool shell_follow_command_cwd = true;
   bool allow_short_master_password = false;
+  /// true — пользователь отказался от мастер-пароля; секреты через DPAPI.
+  bool no_master_password = false;
   int master_password_max_attempts = 5;
   int master_password_lockout_minutes = 20;
   std::string theme = "dark";
@@ -256,6 +276,8 @@ struct Config {
   std::vector<CommandGroup> groups;
   std::vector<Bundle> bundles;
   std::vector<BackupJob> backup_jobs;
+  /// Редактируемая библиотека пресетов; при отсутствии ключа в JSON — seed из builtin.
+  std::vector<PresetTemplate> presets;
   AppSettings settings;
   VaultMeta vault;
   bool has_vault = false;
@@ -302,5 +324,14 @@ Config load_config_from(const std::filesystem::path& path);
 void unlock_secrets(Config& config, const SessionVault& vault);
 void save_config(Config& config, SessionVault& vault);
 void save_config_to(Config& config, SessionVault& vault, const std::filesystem::path& path);
+
+/// Стирает пароли VPS/БД и метаданные vault в памяти (пути к ключам SSH остаются).
+void clear_config_secrets(Config& config);
+/// Убирает зашифрованные пароли и vault из файла конфига на диске.
+void wipe_secrets_from_config_file(const std::filesystem::path& path = {});
+/// Полный сброс: пустой конфиг с встроенными пресетами, без vault.
+void reset_config_fresh(Config& config);
+/// Удаляет config.json (после полного сброса, до нового мастер-пароля).
+void delete_config_file();
 
 }  // namespace fatty

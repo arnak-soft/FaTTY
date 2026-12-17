@@ -51,9 +51,6 @@ class SettingsDialog : public PositionedDialog {
   wxTextCtrl* ssh_{};
   StripedListCtrl* extra_list_{};
   std::vector<ExtraProgram> extra_programs_;
-  ThemedCheckBox* export_secrets_{};
-  ThemedCheckBox* export_settings_{};
-  ThemedCheckBox* import_settings_{};
   ThemedCheckBox* short_pw_{};
   wxTextCtrl* lockout_attempts_{};
   wxTextCtrl* lockout_minutes_{};

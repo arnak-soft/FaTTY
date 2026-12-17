@@ -34,6 +34,12 @@ void test_store() {
   expect(c1.effective_cwd("/home") == "/home", "checkbox off keeps session cwd");
   c1.cd_before_run = true;
   c1.working_dir.clear();
+  cfg.servers[0].general_working_dir = "/srv/general";
+  expect(command_run_working_dir(cfg, c1) == "/srv/general", "Общее uses server general_working_dir");
+  expect(command_display_folder(cfg, c1) == "/srv/general", "display folder for Общее");
+  c1.working_dir = "/opt/cmd";
+  expect(command_run_working_dir(cfg, c1) == "/opt/cmd", "command dir overrides Общее");
+  c1.working_dir.clear();
   cfg.commands.push_back(c1);
   cfg.commands.push_back(c2);
   expect(cfg.commands_for(s.id).size() == 2, "commands_for");

@@ -1,13 +1,16 @@
 #include "ui/dialogs.hpp"
 
+#include "core/dpapi.hpp"
 #include "core/lockout.hpp"
 #include "core/util.hpp"
 #include "ui/theme.hpp"
 #include "ui/widgets.hpp"
 
 #include <algorithm>
+#include <sstream>
 #include <string_view>
 #include <wx/checkbox.h>
+#include <wx/clipbrd.h>
 #include <wx/datectrl.h>
 #include <wx/datetime.h>
 #include <wx/dcclient.h>
@@ -16,10 +19,12 @@
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
 #include <wx/panel.h>
+#include <wx/scrolwin.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
 #include <wx/filename.h>
 #include <wx/stdpaths.h>
+#include <wx/textdlg.h>
 
 #ifdef __WXMSW__
 #ifndef WIN32_LEAN_AND_MEAN
@@ -273,11 +278,11 @@ ServerDialog::ServerDialog(wxWindow* parent, const Server& server, const wxStrin
   grid->Add(pwrow, 1, wxEXPAND);
   wxString note;
   if (is_new) {
-    note = L"После сохранения пароль нельзя просмотреть — только заменить новым.";
+    note = L"После сохранения поле очистится. Показать снова — правый клик по VPS (мастер-пароль).";
   } else if (!stored_password_.empty()) {
-    note = L"Пароль сохранён, просмотр недоступен. Оставьте поле пустым, чтобы не менять.";
+    note = L"Пароль сохранён. Поле пустое — не менять. Показать — правый клик по VPS.";
   } else {
-    note = L"Пароль не задан. После сохранения его нельзя будет просмотреть.";
+    note = L"Пароль не задан. После сохранения показать можно через правый клик по VPS.";
   }
   grid->Add(new wxStaticText(body, wxID_ANY, L""), 0);
   auto* note_l = new wxStaticText(body, wxID_ANY, note);
@@ -611,88 +616,647 @@ void ServerDialog::on_ok(wxCommandEvent&) {
   EndModal(wxID_OK);
 }
 
-PresetDialog::PresetDialog(wxWindow* parent, const Server& server)
-    : PositionedDialog(parent, wxString::FromUTF8("Пресеты — " + server.name), wxSize(560, 520)) {
-  auto* body = new wxPanel(this);
-  auto* form = new wxFlexGridSizer(3, 2, 6, 8);
-  form->AddGrowableCol(1);
-  form->Add(new wxStaticText(body, wxID_ANY, L"Каталог приложения"), 0, wxALIGN_CENTER_VERTICAL);
-  app_dir_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(kDefaultAppDir));
-  style_text(app_dir_);
-  form->Add(app_dir_, 1, wxEXPAND);
-  form->Add(new wxStaticText(body, wxID_ANY, L"Ветка git"), 0, wxALIGN_CENTER_VERTICAL);
-  branch_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(kDefaultBranch));
-  style_text(branch_);
-  form->Add(branch_, 1, wxEXPAND);
-  form->Add(new wxStaticText(body, wxID_ANY, L"Процесс pm2"), 0, wxALIGN_CENTER_VERTICAL);
-  pm2_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(kDefaultPm2));
-  style_text(pm2_);
-  form->Add(pm2_, 1, wxEXPAND);
+namespace {
 
-  auto* refresh = make_button(body, L"Обновить список", BtnIcon::Refresh);
-  list_ = new wxPanel(body);
+class PresetEditDialog : public PositionedDialog {
+ public:
+  PresetEditDialog(wxWindow* parent, const PresetTemplate& src, const wxString& title)
+      : PositionedDialog(parent, title, wxSize(560, 480)), result(src) {
+    auto* body = new wxPanel(this);
+    const int gap = FromDIP(8);
+    auto* form = new wxFlexGridSizer(2, 2, gap, gap);
+    form->AddGrowableCol(1);
+    name_ = labeled_entry(body, form, L"Имя", wxString::FromUTF8(src.name));
+    form->Add(new wxStaticText(body, wxID_ANY, L"Категория"), 0, wxALIGN_CENTER_VERTICAL);
+    cat_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
+                            wxArrayString{L"Деплой", L"Сервер"});
+    cat_->SetSelection(src.category == kPresetCatServer ? 1 : 0);
+    form->Add(cat_, 1, wxEXPAND);
+    comment_ = labeled_entry(body, form, L"Комментарий", wxString::FromUTF8(src.comment));
+    form->Add(new wxStaticText(body, wxID_ANY, L"Команда"), 0, wxALIGN_TOP | wxTOP, 4);
+    cmd_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(src.command), wxDefaultPosition, wxDefaultSize,
+                          wxTE_MULTILINE | wxTE_RICH2 | wxHSCROLL);
+    style_text(cmd_, false);
+    cmd_->SetFont(Theme::mono());
+    cmd_->SetMinSize(FromDIP(wxSize(360, 100)));
+    form->Add(cmd_, 1, wxEXPAND);
+    cwd_ = labeled_entry(body, form, L"Каталог", wxString::FromUTF8(src.working_dir));
+    cwd_->SetHint(L"{app} или пусто");
+    timeout_ = labeled_entry(body, form, L"Таймаут, с", wxString::FromUTF8(std::to_string(src.timeout_sec)));
+    form->Add(new wxStaticText(body, wxID_ANY, L""), 0);
+    login_ = new ThemedCheckBox(body, wxID_ANY, L"Login-shell");
+    login_->SetValue(src.login_shell);
+    form->Add(login_, 1, wxEXPAND);
+    auto* hint = new wxStaticText(body, wxID_ANY, L"Плейсхолдеры: {app}  {branch}  {pm2}");
+    hint->SetName(L"muted");
+    hint->SetForegroundColour(Theme::muted());
+    auto* btns = new wxBoxSizer(wxHORIZONTAL);
+    btns->AddStretchSpacer();
+    auto* save = accent_button(body, L"Сохранить", BtnIcon::Save);
+    btns->Add(save, 0, wxRIGHT, gap);
+    btns->Add(make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL));
+    save->SetDefault();
+    auto* root = new wxBoxSizer(wxVERTICAL);
+    root->Add(form, 1, wxEXPAND | wxALL, 12);
+    root->Add(hint, 0, wxLEFT | wxRIGHT | wxBOTTOM, 12);
+    root->Add(btns, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
+    body->SetSizer(root);
+    auto* outer = new wxBoxSizer(wxVERTICAL);
+    outer->Add(body, 1, wxEXPAND);
+    SetSizer(outer);
+    apply_dark(this);
+    save->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+      auto name = trim(std::string(name_->GetValue().utf8_string()));
+      if (name.empty()) {
+        wxMessageBox(L"Укажите имя.", L"Пресет", wxOK | wxICON_WARNING, this);
+        return;
+      }
+      long t = 180;
+      if (!timeout_->GetValue().ToLong(&t) || t <= 0) {
+        wxMessageBox(L"Таймаут должен быть положительным числом.", L"Пресет", wxOK | wxICON_WARNING, this);
+        return;
+      }
+      result.name = name;
+      result.comment = trim(std::string(comment_->GetValue().utf8_string()));
+      result.command = std::string(cmd_->GetValue().utf8_string());
+      result.working_dir = trim(std::string(cwd_->GetValue().utf8_string()));
+      result.category = cat_->GetSelection() == 1 ? kPresetCatServer : kPresetCatDeploy;
+      result.timeout_sec = static_cast<int>(t);
+      result.login_shell = login_->GetValue();
+      accepted = true;
+      EndModal(wxID_OK);
+    });
+  }
+
+  PresetTemplate result;
+  bool accepted = false;
+
+ private:
+  wxTextCtrl* name_{};
+  ThemedChoice* cat_{};
+  wxTextCtrl* comment_{};
+  wxTextCtrl* cmd_{};
+  wxTextCtrl* cwd_{};
+  wxTextCtrl* timeout_{};
+  ThemedCheckBox* login_{};
+};
+
+}  // namespace
+
+PresetDialog::PresetDialog(wxWindow* parent, Config& config, const std::string& server_id,
+                           const std::string& initial_group_id)
+    : PositionedDialog(parent, L"Пресеты", wxSize(920, 640)), config_(config), server_id_(server_id) {
+  ensure_library();
+  auto* server = config_.server_by_id(server_id_);
+  const std::string title = server ? ("Пресеты — " + server->name) : "Пресеты";
+  SetTitle(wxString::FromUTF8(title));
+
+  auto* body = new wxPanel(this);
+  const int gap = FromDIP(8);
+
+  auto* form = new wxFlexGridSizer(3, 2, gap, gap);
+  form->AddGrowableCol(1);
+  const std::string app0 = server && !server->app_dir.empty() ? server->app_dir : kDefaultAppDir;
+  const std::string br0 = server && !server->git_branch.empty() ? server->git_branch : kDefaultBranch;
+  const std::string pm0 = server && !server->pm2_name.empty() ? server->pm2_name : kDefaultPm2;
+  app_dir_ = labeled_entry(body, form, L"Каталог приложения", wxString::FromUTF8(app0));
+  branch_ = labeled_entry(body, form, L"Ветка git", wxString::FromUTF8(br0));
+  pm2_ = labeled_entry(body, form, L"Процесс pm2", wxString::FromUTF8(pm0));
+
+  auto* target = new wxFlexGridSizer(2, 3, gap, gap);
+  target->AddGrowableCol(0);
+  target->AddGrowableCol(1);
+  target->Add(new wxStaticText(body, wxID_ANY, L"Группа назначения"), 0);
+  target->Add(new wxStaticText(body, wxID_ANY, L"Если имя уже есть"), 0);
+  target->Add(new wxStaticText(body, wxID_ANY, L""), 0);
+  group_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxArrayString());
+  dup_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
+                          wxArrayString{L"Пропустить", L"Обновить команду", L"Добавить как «… (2)»"});
+  dup_->SetSelection(0);
+  use_group_cwd_ = new ThemedCheckBox(body, wxID_ANY, L"Каталог группы, если задан");
+  target->Add(group_, 1, wxEXPAND);
+  target->Add(dup_, 1, wxEXPAND);
+  target->Add(use_group_cwd_, 0, wxALIGN_CENTER_VERTICAL);
+
+  auto* filters = new wxBoxSizer(wxHORIZONTAL);
+  filter_choice_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
+                                   wxArrayString{L"Все", L"Деплой", L"Сервер"});
+  filter_choice_->SetSelection(0);
+  filters->Add(new wxStaticText(body, wxID_ANY, L"Фильтр"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
+  filters->Add(filter_choice_, 0, wxRIGHT, gap * 2);
+  auto* sel_all = make_button(body, L"Выбрать все");
+  auto* sel_none = make_button(body, L"Снять");
+  filters->Add(sel_all, 0, wxRIGHT, gap);
+  filters->Add(sel_none, 0);
+
+  list_ = new wxScrolledWindow(body, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxBORDER_SIMPLE);
+  list_->SetScrollRate(0, FromDIP(12));
+  list_sizer_ = new wxBoxSizer(wxVERTICAL);
+  list_->SetSizer(list_sizer_);
+
+  preview_ = new wxTextCtrl(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
+                            wxTE_MULTILINE | wxTE_READONLY | wxTE_RICH2 | wxHSCROLL | wxBORDER_SIMPLE);
+  style_text(preview_, false);
+  preview_->SetFont(Theme::mono());
+  preview_->SetMinSize(FromDIP(wxSize(280, 160)));
+
+  auto* lib_tools = new wxBoxSizer(wxHORIZONTAL);
+  auto* add_tpl = make_button(body, L"Новый шаблон", BtnIcon::Plus);
+  auto* edit_tpl = make_button(body, L"Изменить");
+  auto* dup_tpl = make_button(body, L"Дублировать");
+  auto* del_tpl = make_button(body, L"Удалить");
+  auto* up_tpl = make_button(body, L"↑");
+  auto* down_tpl = make_button(body, L"↓");
+  auto* reset_tpl = make_button(body, L"Сбросить к встроенным");
+  lib_tools->Add(add_tpl, 0, wxRIGHT, 4);
+  lib_tools->Add(edit_tpl, 0, wxRIGHT, 4);
+  lib_tools->Add(dup_tpl, 0, wxRIGHT, 4);
+  lib_tools->Add(del_tpl, 0, wxRIGHT, 4);
+  lib_tools->Add(up_tpl, 0, wxRIGHT, 4);
+  lib_tools->Add(down_tpl, 0, wxRIGHT, 4);
+  lib_tools->AddStretchSpacer();
+  lib_tools->Add(reset_tpl, 0);
+
+  auto* left = new wxBoxSizer(wxVERTICAL);
+  left->Add(new wxStaticText(body, wxID_ANY, L"Библиотека"), 0, wxBOTTOM, 4);
+  left->Add(list_, 1, wxEXPAND);
+  left->Add(lib_tools, 0, wxEXPAND | wxTOP, gap);
+
+  auto* right = new wxBoxSizer(wxVERTICAL);
+  right->Add(new wxStaticText(body, wxID_ANY, L"Превью"), 0, wxBOTTOM, 4);
+  right->Add(preview_, 1, wxEXPAND);
+
+  auto* split = new wxBoxSizer(wxHORIZONTAL);
+  split->Add(left, 3, wxEXPAND | wxRIGHT, gap);
+  split->Add(right, 2, wxEXPAND);
+
+  status_ = new wxStaticText(body, wxID_ANY, L"Одиночное «Добавить» не закрывает окно.");
+  status_->SetName(L"muted");
+  status_->SetForegroundColour(Theme::muted());
+
   auto* btns = new wxBoxSizer(wxHORIZONTAL);
-  btns->AddStretchSpacer();
-  auto* add = accent_button(body, L"Добавить выбранные", BtnIcon::Plus);
-  btns->Add(add, 0, wxRIGHT, 8);
-  btns->Add(make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL));
-  add->SetDefault();
+  btns->Add(status_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
+  auto* apply = accent_button(body, L"Добавить выбранные", BtnIcon::Plus);
+  auto* close_btn = make_button(body, L"Закрыть", BtnIcon::Cancel, wxID_CANCEL);
+  btns->Add(apply, 0, wxRIGHT, gap);
+  btns->Add(close_btn, 0);
+  apply->SetDefault();
 
   auto* root = new wxBoxSizer(wxVERTICAL);
   root->Add(form, 0, wxEXPAND | wxALL, 12);
-  root->Add(refresh, 0, wxLEFT, 12);
-  root->Add(list_, 1, wxEXPAND | wxALL, 12);
-  root->Add(btns, 0, wxEXPAND | wxALL, 12);
+  root->Add(target, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
+  root->Add(filters, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
+  root->Add(split, 1, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
+  root->Add(btns, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 12);
   body->SetSizer(root);
   auto* outer = new wxBoxSizer(wxVERTICAL);
   outer->Add(body, 1, wxEXPAND);
   SetSizer(outer);
-  rebuild();
+
+  rebuild_groups();
+  {
+    int sel = 0;
+    for (std::size_t i = 0; i < group_ids_.size(); ++i) {
+      if (group_ids_[i] == initial_group_id) {
+        sel = static_cast<int>(i);
+        break;
+      }
+    }
+    if (group_->GetCount() > 0) group_->SetSelection(sel);
+  }
+  checked_.assign(config_.presets.size(), true);
+  if (!config_.presets.empty()) selected_id_ = config_.presets.front().id;
+  rebuild_list();
+  refresh_preview();
   apply_dark(this);
-  refresh->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { rebuild(); });
-  add->Bind(wxEVT_BUTTON, &PresetDialog::on_ok, this);
+
+  auto on_params = [this](wxCommandEvent&) { refresh_preview(); };
+  app_dir_->Bind(wxEVT_TEXT, on_params);
+  branch_->Bind(wxEVT_TEXT, on_params);
+  pm2_->Bind(wxEVT_TEXT, on_params);
+  group_->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) {
+    if (group_->GetSelection() >= 0 && group_->GetSelection() < static_cast<int>(group_ids_.size()) &&
+        group_ids_[static_cast<std::size_t>(group_->GetSelection())] == "__new__") {
+      auto name = wxGetTextFromUser(L"Имя новой группы", L"Новая группа", L"", this);
+      auto trimmed = trim(std::string(name.utf8_string()));
+      if (trimmed.empty()) {
+        group_->SetSelection(0);
+      } else {
+        auto g = CommandGroup::make_new(server_id_, trimmed);
+        config_.groups.push_back(g);
+        dirty_ = true;
+        rebuild_groups();
+        for (std::size_t i = 0; i < group_ids_.size(); ++i) {
+          if (group_ids_[i] == g.id) {
+            group_->SetSelection(static_cast<int>(i));
+            break;
+          }
+        }
+        set_status(wxString::FromUTF8("Группа «" + trimmed + "» создана"), true);
+      }
+    }
+    refresh_preview();
+  });
+  dup_->Bind(wxEVT_COMBOBOX, on_params);
+  use_group_cwd_->Bind(wxEVT_CHECKBOX, on_params);
+  filter_choice_->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) {
+    filter_ = static_cast<Filter>(std::max(0, filter_choice_->GetSelection()));
+    rebuild_list();
+    refresh_preview();
+  });
+  sel_all->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    for (std::size_t i = 0; i < config_.presets.size(); ++i) {
+      const auto& cat = config_.presets[i].category;
+      const bool vis = filter_ == Filter::All || (filter_ == Filter::Deploy && cat != kPresetCatServer) ||
+                       (filter_ == Filter::Server && cat == kPresetCatServer);
+      if (vis && i < checked_.size()) checked_[i] = true;
+    }
+    rebuild_list();
+  });
+  sel_none->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    for (std::size_t i = 0; i < config_.presets.size(); ++i) {
+      const auto& cat = config_.presets[i].category;
+      const bool vis = filter_ == Filter::All || (filter_ == Filter::Deploy && cat != kPresetCatServer) ||
+                       (filter_ == Filter::Server && cat == kPresetCatServer);
+      if (vis && i < checked_.size()) checked_[i] = false;
+    }
+    rebuild_list();
+  });
+  add_tpl->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { edit_template(true); });
+  edit_tpl->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { edit_template(false); });
+  dup_tpl->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    auto it = std::find_if(config_.presets.begin(), config_.presets.end(),
+                           [&](const PresetTemplate& p) { return p.id == selected_id_; });
+    if (it == config_.presets.end()) return;
+    auto copy = *it;
+    copy.id = new_uuid();
+    copy.name += " (копия)";
+    const auto pos = static_cast<std::size_t>(std::distance(config_.presets.begin(), it));
+    config_.presets.insert(it + 1, copy);
+    checked_.insert(checked_.begin() + static_cast<std::ptrdiff_t>(pos) + 1, true);
+    selected_id_ = copy.id;
+    dirty_ = true;
+    rebuild_list();
+    refresh_preview();
+  });
+  del_tpl->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    auto it = std::find_if(config_.presets.begin(), config_.presets.end(),
+                           [&](const PresetTemplate& p) { return p.id == selected_id_; });
+    if (it == config_.presets.end()) return;
+    if (!ask_confirm(this, L"Пресеты", wxString::FromUTF8("Удалить шаблон «" + it->name + "»?"), L"Удалить",
+                     false, BtnIcon::Trash))
+      return;
+    const auto pos = static_cast<std::size_t>(std::distance(config_.presets.begin(), it));
+    config_.presets.erase(it);
+    if (pos < checked_.size()) checked_.erase(checked_.begin() + static_cast<std::ptrdiff_t>(pos));
+    selected_id_ = config_.presets.empty() ? "" : config_.presets[std::min(pos, config_.presets.size() - 1)].id;
+    dirty_ = true;
+    rebuild_list();
+    refresh_preview();
+  });
+  auto move_sel = [this](int delta) {
+    auto it = std::find_if(config_.presets.begin(), config_.presets.end(),
+                           [&](const PresetTemplate& p) { return p.id == selected_id_; });
+    if (it == config_.presets.end()) return;
+    const int i = static_cast<int>(std::distance(config_.presets.begin(), it));
+    const int j = i + delta;
+    if (j < 0 || j >= static_cast<int>(config_.presets.size())) return;
+    std::swap(config_.presets[static_cast<std::size_t>(i)], config_.presets[static_cast<std::size_t>(j)]);
+    if (static_cast<std::size_t>(i) < checked_.size() && static_cast<std::size_t>(j) < checked_.size()) {
+      const char tmp = checked_[static_cast<std::size_t>(i)];
+      checked_[static_cast<std::size_t>(i)] = checked_[static_cast<std::size_t>(j)];
+      checked_[static_cast<std::size_t>(j)] = tmp;
+    }
+    dirty_ = true;
+    rebuild_list();
+  };
+  up_tpl->Bind(wxEVT_BUTTON, [move_sel](wxCommandEvent&) { move_sel(-1); });
+  down_tpl->Bind(wxEVT_BUTTON, [move_sel](wxCommandEvent&) { move_sel(1); });
+  reset_tpl->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    if (!ask_confirm(this, L"Пресеты",
+                     L"Заменить всю библиотеку встроенным набором?\nСвои шаблоны и правки будут удалены.",
+                     L"Сбросить", false))
+      return;
+    config_.presets = builtin_preset_templates();
+    checked_.assign(config_.presets.size(), true);
+    selected_id_ = config_.presets.empty() ? "" : config_.presets.front().id;
+    dirty_ = true;
+    rebuild_list();
+    refresh_preview();
+    set_status(L"Библиотека сброшена к встроенным", true);
+  });
+  apply->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { apply_selected(); });
+  close_btn->Bind(wxEVT_BUTTON, &PresetDialog::on_close, this);
+  Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
+    flush_server_params();
+    e.Skip();
+  });
 }
 
-void PresetDialog::rebuild() {
+void PresetDialog::ensure_library() {
+  if (config_.presets.empty()) {
+    config_.presets = builtin_preset_templates();
+    dirty_ = true;
+  }
+  if (checked_.size() != config_.presets.size()) checked_.assign(config_.presets.size(), true);
+}
+
+void PresetDialog::rebuild_groups() {
+  group_->Clear();
+  group_ids_.clear();
+  group_->Append(L"Без группы");
+  group_ids_.push_back("");
+  for (const auto& g : config_.groups_for(server_id_)) {
+    group_->Append(wxString::FromUTF8(g.name));
+    group_ids_.push_back(g.id);
+  }
+  group_->Append(L"+ Новая группа…");
+  group_ids_.push_back("__new__");
+}
+
+void PresetDialog::set_status(const wxString& text, bool ok) {
+  status_->SetLabel(text);
+  status_->SetForegroundColour(ok ? Theme::ok() : Theme::muted());
+  status_->GetParent()->Layout();
+}
+
+void PresetDialog::flush_server_params() {
+  auto* s = config_.server_by_id(server_id_);
+  if (!s) return;
+  const auto app = trim(std::string(app_dir_->GetValue().utf8_string()));
+  const auto branch = trim(std::string(branch_->GetValue().utf8_string()));
+  const auto pm2 = trim(std::string(pm2_->GetValue().utf8_string()));
+  if (s->app_dir != app || s->git_branch != branch || s->pm2_name != pm2) {
+    s->app_dir = app;
+    s->git_branch = branch;
+    s->pm2_name = pm2;
+    dirty_ = true;
+  }
+}
+
+std::string PresetDialog::selected_group_id() const {
+  const int sel = group_->GetSelection();
+  if (sel < 0 || sel >= static_cast<int>(group_ids_.size())) return {};
+  auto id = group_ids_[static_cast<std::size_t>(sel)];
+  if (id == "__new__") return {};
+  return id;
+}
+
+PresetDialog::DupPolicy PresetDialog::dup_policy() const {
+  switch (dup_->GetSelection()) {
+    case 1:
+      return DupPolicy::Update;
+    case 2:
+      return DupPolicy::Copy;
+    default:
+      return DupPolicy::Skip;
+  }
+}
+
+bool PresetDialog::name_exists(const std::string& name) const {
+  for (const auto& c : config_.commands) {
+    if (c.server_id == server_id_ && c.name == name) return true;
+  }
+  return false;
+}
+
+std::string PresetDialog::unique_name(const std::string& base) const {
+  if (!name_exists(base)) return base;
+  for (int n = 2;; ++n) {
+    auto cand = base + " (" + std::to_string(n) + ")";
+    if (!name_exists(cand)) return cand;
+  }
+}
+
+std::string PresetDialog::resolve_cwd(const ExpandedPreset& exp) const {
+  if (use_group_cwd_->GetValue()) {
+    const auto gid = selected_group_id();
+    if (gid.empty()) {
+      if (auto* s = config_.server_by_id(server_id_); s && !s->general_working_dir.empty()) {
+        return s->general_working_dir;
+      }
+    } else if (auto* g = config_.group_by_id(gid); g && !g->working_dir.empty()) {
+      return g->working_dir;
+    }
+  }
+  return exp.working_dir;
+}
+
+void PresetDialog::rebuild_list() {
   list_->DestroyChildren();
   checks_.clear();
-  auto* sizer = new wxBoxSizer(wxVERTICAL);
-  presets_ = all_presets(std::string(app_dir_->GetValue().utf8_string()),
-                         std::string(branch_->GetValue().utf8_string()),
-                         std::string(pm2_->GetValue().utf8_string()), true);
-  for (const auto& p : presets_) {
-    std::string extra = !p.comment.empty() ? p.comment
-                                           : (p.command.size() > 80 ? p.command.substr(0, 77) + "…" : p.command);
-    auto* cb = new ThemedCheckBox(list_, wxID_ANY, wxString::FromUTF8(p.name + "  —  " + extra));
-    cb->SetValue(true);
-    sizer->Add(cb, 0, wxBOTTOM, 4);
+  list_sizer_ = new wxBoxSizer(wxVERTICAL);
+  list_->SetSizer(list_sizer_);
+  if (checked_.size() != config_.presets.size()) checked_.assign(config_.presets.size(), true);
+
+  for (std::size_t i = 0; i < config_.presets.size(); ++i) {
+    const auto& p = config_.presets[i];
+    const bool vis = filter_ == Filter::All || (filter_ == Filter::Deploy && p.category != kPresetCatServer) ||
+                     (filter_ == Filter::Server && p.category == kPresetCatServer);
+    if (!vis) continue;
+
+    auto* row = new wxPanel(list_);
+    auto* row_s = new wxBoxSizer(wxHORIZONTAL);
+    std::string label = p.name;
+    if (!p.comment.empty()) label += "  —  " + p.comment;
+    if (name_exists(p.name)) label += "  [уже есть]";
+    auto* cb = new ThemedCheckBox(row, wxID_ANY, wxString::FromUTF8(label));
+    cb->SetValue(i < checked_.size() && checked_[i]);
+    auto* add = make_button(row, L"Добавить", BtnIcon::Plus);
+    row_s->Add(cb, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+    row_s->Add(add, 0, wxALIGN_CENTER_VERTICAL);
+    row->SetSizer(row_s);
+    list_sizer_->Add(row, 0, wxEXPAND | wxBOTTOM, 4);
     checks_.push_back(cb);
+
+    const std::string id = p.id;
+    const std::size_t idx = i;
+    cb->Bind(wxEVT_CHECKBOX, [this, idx](wxCommandEvent& e) {
+      if (idx < checked_.size()) checked_[idx] = e.IsChecked();
+    });
+    row->Bind(wxEVT_LEFT_DOWN, [this, id](wxMouseEvent&) {
+      selected_id_ = id;
+      refresh_preview();
+    });
+    cb->Bind(wxEVT_LEFT_DOWN, [this, id](wxMouseEvent& e) {
+      selected_id_ = id;
+      refresh_preview();
+      e.Skip();
+    });
+    add->Bind(wxEVT_BUTTON, [this, id](wxCommandEvent&) {
+      selected_id_ = id;
+      auto it = std::find_if(config_.presets.begin(), config_.presets.end(),
+                             [&](const PresetTemplate& t) { return t.id == id; });
+      if (it == config_.presets.end()) return;
+      apply_one(*it, true);
+      rebuild_list();
+      refresh_preview();
+    });
   }
-  list_->SetSizer(sizer);
+  list_->FitInside();
   list_->Layout();
   apply_dark(list_);
 }
 
-void PresetDialog::on_ok(wxCommandEvent&) {
-  result.clear();
-  for (std::size_t i = 0; i < checks_.size(); ++i) {
-    if (checks_[i]->GetValue()) result.push_back(presets_[i]);
+void PresetDialog::refresh_preview() {
+  auto it = std::find_if(config_.presets.begin(), config_.presets.end(),
+                         [&](const PresetTemplate& p) { return p.id == selected_id_; });
+  if (it == config_.presets.end()) {
+    preview_->ChangeValue(L"Выберите шаблон слева.");
+    return;
   }
-  if (result.empty()) {
+  const auto app = std::string(app_dir_->GetValue().utf8_string());
+  const auto branch = std::string(branch_->GetValue().utf8_string());
+  const auto pm2 = std::string(pm2_->GetValue().utf8_string());
+  auto exp = expand_preset(*it, app, branch, pm2);
+  const auto cwd = resolve_cwd(exp);
+  std::string group_name = "Без группы";
+  const auto gid = selected_group_id();
+  if (!gid.empty()) {
+    if (auto* g = config_.group_by_id(gid)) group_name = g->name;
+  }
+  std::ostringstream oss;
+  oss << "Имя: " << exp.name;
+  if (name_exists(it->name)) oss << "  (уже на VPS)";
+  oss << "\nГруппа: " << group_name;
+  oss << "\nКаталог: " << (cwd.empty() ? "(не задан)" : cwd);
+  oss << "\nКоманда:\n" << exp.command;
+  oss << "\n\nТаймаут: " << exp.timeout_sec << " сек, login=" << (exp.login_shell ? "да" : "нет");
+  oss << "\nШаблон: " << it->command;
+  preview_->ChangeValue(wxString::FromUTF8(oss.str()));
+}
+
+bool PresetDialog::apply_one(const PresetTemplate& tmpl, bool from_row) {
+  flush_server_params();
+  const auto app = std::string(app_dir_->GetValue().utf8_string());
+  const auto branch = std::string(branch_->GetValue().utf8_string());
+  const auto pm2 = std::string(pm2_->GetValue().utf8_string());
+  auto exp = expand_preset(tmpl, app, branch, pm2);
+  const auto policy = dup_policy();
+  const bool exists = name_exists(tmpl.name);
+
+  if (exists && policy == DupPolicy::Skip) {
+    ++skipped_count_;
+    if (from_row) set_status(wxString::FromUTF8("Пропущено «" + tmpl.name + "» — уже есть"), false);
+    return false;
+  }
+
+  const auto gid = selected_group_id();
+  const auto cwd = resolve_cwd(exp);
+
+  if (exists && policy == DupPolicy::Update) {
+    for (auto& c : config_.commands) {
+      if (c.server_id == server_id_ && c.name == tmpl.name) {
+        c.comment = exp.comment;
+        c.command = exp.command;
+        c.timeout_sec = exp.timeout_sec;
+        c.login_shell = exp.login_shell;
+        c.confirm_before_run = exp.confirm_before_run;
+        c.group_id = gid;
+        c.working_dir = cwd;
+        c.cd_before_run = !cwd.empty();
+        break;
+      }
+    }
+    config_.settings.last_group_by_server[server_id_] = gid;
+    ++updated_count_;
+    dirty_ = true;
+    if (from_row) set_status(wxString::FromUTF8("Обновлена «" + tmpl.name + "»"), true);
+    return true;
+  }
+
+  auto cmd = Command::make_new(server_id_);
+  cmd.name = (exists && policy == DupPolicy::Copy) ? unique_name(tmpl.name) : exp.name;
+  cmd.comment = exp.comment;
+  cmd.command = exp.command;
+  cmd.timeout_sec = exp.timeout_sec;
+  cmd.login_shell = exp.login_shell;
+  cmd.confirm_before_run = exp.confirm_before_run;
+  cmd.group_id = gid;
+  cmd.working_dir = cwd;
+  cmd.cd_before_run = !cwd.empty();
+  config_.commands.push_back(cmd);
+  config_.settings.last_group_by_server[server_id_] = gid;
+  ++added_count_;
+  dirty_ = true;
+  if (from_row) {
+    set_status(wxString::FromUTF8("Добавлена «" + cmd.name + "»"), true);
+  }
+  return true;
+}
+
+void PresetDialog::apply_selected() {
+  int batch_added = 0, batch_updated = 0, batch_skipped = 0;
+  const int a0 = added_count_, u0 = updated_count_, s0 = skipped_count_;
+  bool any = false;
+  for (std::size_t i = 0; i < config_.presets.size(); ++i) {
+    const auto& p = config_.presets[i];
+    const bool vis = filter_ == Filter::All || (filter_ == Filter::Deploy && p.category != kPresetCatServer) ||
+                     (filter_ == Filter::Server && p.category == kPresetCatServer);
+    if (!vis) continue;
+    if (i >= checked_.size() || !checked_[i]) continue;
+    any = true;
+    apply_one(p, false);
+  }
+  if (!any) {
     wxMessageBox(L"Ничего не выбрано.", L"Пресеты", wxOK | wxICON_WARNING, this);
     return;
   }
-  accepted = true;
-  EndModal(wxID_OK);
+  batch_added = added_count_ - a0;
+  batch_updated = updated_count_ - u0;
+  batch_skipped = skipped_count_ - s0;
+  set_status(wxString::Format(L"Выбранные: добавлено %d, обновлено %d, пропущено %d", batch_added, batch_updated,
+                              batch_skipped),
+             true);
+  rebuild_list();
+  refresh_preview();
 }
 
-CommandDialog::CommandDialog(wxWindow* parent, const Command& command, const std::vector<Server>& servers,
-                             const std::vector<CommandGroup>& groups, const wxString& title)
-    : PositionedDialog(parent, title, wxSize(680, 680)), command_(command), servers_(servers), groups_(groups) {
+void PresetDialog::edit_template(bool is_new) {
+  PresetTemplate src;
+  if (is_new) {
+    src = PresetTemplate::make_new();
+    src.name = "Новый пресет";
+    src.command = "git pull origin {branch}";
+    src.working_dir = "{app}";
+    src.category = filter_ == Filter::Server ? kPresetCatServer : kPresetCatDeploy;
+  } else {
+    auto it = std::find_if(config_.presets.begin(), config_.presets.end(),
+                           [&](const PresetTemplate& p) { return p.id == selected_id_; });
+    if (it == config_.presets.end()) return;
+    src = *it;
+  }
+  PresetEditDialog dlg(this, src, is_new ? L"Новый шаблон" : L"Изменить шаблон");
+  if (dlg.ShowModal() != wxID_OK || !dlg.accepted) return;
+  if (is_new) {
+    config_.presets.push_back(dlg.result);
+    checked_.push_back(true);
+    selected_id_ = dlg.result.id;
+  } else {
+    auto it = std::find_if(config_.presets.begin(), config_.presets.end(),
+                           [&](const PresetTemplate& p) { return p.id == selected_id_; });
+    if (it == config_.presets.end()) return;
+    const auto id = it->id;
+    *it = dlg.result;
+    it->id = id;
+  }
+  dirty_ = true;
+  rebuild_list();
+  refresh_preview();
+}
+
+void PresetDialog::on_close(wxCommandEvent&) {
+  flush_server_params();
+  EndModal(wxID_CANCEL);
+}
+
+CommandDialog::CommandDialog(wxWindow* parent, const Command& command, const Config& config, const wxString& title)
+    : PositionedDialog(parent, title, wxSize(680, 680)), command_(command), servers_(config.servers),
+      groups_(config.groups), presets_(config.presets) {
   auto* body = new wxPanel(this);
   const int gap = FromDIP(8);
 
-  presets_ = all_presets();
+  if (presets_.empty()) presets_ = builtin_preset_templates();
   wxArrayString pname;
   for (const auto& p : presets_) pname.Add(wxString::FromUTF8(p.name));
   preset_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, pname);
@@ -705,7 +1269,7 @@ CommandDialog::CommandDialog(wxWindow* parent, const Command& command, const std
 
   // wxTE_RICH2 обязателен на Windows: без него SetForegroundColour у multiline
   // не действует — на тёмном фоне текст не видно при наборе.
-  text_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(command.command), wxDefaultPosition, wxDefaultSize,
+  text_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(command_.command), wxDefaultPosition, wxDefaultSize,
                          wxTE_MULTILINE | wxTE_RICH2 | wxHSCROLL);
   style_text(text_, false);
   text_->SetFont(Theme::mono());
@@ -716,16 +1280,16 @@ CommandDialog::CommandDialog(wxWindow* parent, const Command& command, const std
 
   auto* who = new wxFlexGridSizer(4, 2, gap, gap);
   who->AddGrowableCol(1);
-  name_ = labeled_entry(body, who, L"Название", wxString::FromUTF8(command.name));
-  comment_ = labeled_entry(body, who, L"Комментарий", wxString::FromUTF8(command.comment));
+  name_ = labeled_entry(body, who, L"Название", wxString::FromUTF8(command_.name));
+  comment_ = labeled_entry(body, who, L"Комментарий", wxString::FromUTF8(command_.comment));
   comment_->SetHint(L"Необязательно — видно в списке");
   who->Add(new wxStaticText(body, wxID_ANY, L"VPS"), 0, wxALIGN_CENTER_VERTICAL);
   wxArrayString names;
   wxString current;
-  for (const auto& s : servers) {
-    if (s.archived && s.id != command.server_id) continue;
+  for (const auto& s : servers_) {
+    if (s.archived && s.id != command_.server_id) continue;
     names.Add(wxString::FromUTF8(s.name));
-    if (s.id == command.server_id) current = wxString::FromUTF8(s.name);
+    if (s.id == command_.server_id) current = wxString::FromUTF8(s.name);
   }
   server_ = new ThemedChoice(body, wxID_ANY, current, wxDefaultPosition, wxDefaultSize, names);
   who->Add(server_, 1, wxEXPAND);
@@ -736,29 +1300,29 @@ CommandDialog::CommandDialog(wxWindow* parent, const Command& command, const std
 
   auto* run = new wxFlexGridSizer(6, 2, gap, gap);
   run->AddGrowableCol(1);
-  working_dir_ = labeled_entry(body, run, L"Каталог", wxString::FromUTF8(command.working_dir));
+  working_dir_ = labeled_entry(body, run, L"Каталог", wxString::FromUTF8(command_.working_dir));
   working_dir_->SetHint(L"/var/www/app или относительный путь");
   run->Add(new wxStaticText(body, wxID_ANY, L""), 0);
   cd_before_ = new ThemedCheckBox(body, wxID_ANY, L"Переходить в каталог перед выполнением");
-  cd_before_->SetValue(command.cd_before_run);
+  cd_before_->SetValue(command_.cd_before_run);
   run->Add(cd_before_, 1, wxEXPAND);
   run->Add(new wxStaticText(body, wxID_ANY, L"Shell"), 0, wxALIGN_CENTER_VERTICAL);
   shell_ = new ThemedChoice(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
                             wxArrayString{L"как у VPS", L"bash", L"sh"});
-  if (command.remote_shell.empty()) {
+  if (command_.remote_shell.empty()) {
     shell_->SetSelection(0);
   } else {
-    shell_->SetSelection(normalize_remote_shell(command.remote_shell) == "sh" ? 2 : 1);
+    shell_->SetSelection(normalize_remote_shell(command_.remote_shell) == "sh" ? 2 : 1);
   }
   run->Add(shell_, 1, wxEXPAND);
-  timeout_ = labeled_entry(body, run, L"Таймаут, с", wxString::FromUTF8(std::to_string(command.timeout_sec)));
+  timeout_ = labeled_entry(body, run, L"Таймаут, с", wxString::FromUTF8(std::to_string(command_.timeout_sec)));
   run->Add(new wxStaticText(body, wxID_ANY, L""), 0);
   login_ = new ThemedCheckBox(body, wxID_ANY, L"Login-shell (bash -lc) — подхватывает PATH из .bashrc");
-  login_->SetValue(command.login_shell);
+  login_->SetValue(command_.login_shell);
   run->Add(login_, 1, wxEXPAND);
   run->Add(new wxStaticText(body, wxID_ANY, L""), 0);
   confirm_ = new ThemedCheckBox(body, wxID_ANY, L"Предупреждать перед запуском");
-  confirm_->SetValue(command.confirm_before_run);
+  confirm_->SetValue(command_.confirm_before_run);
   run->Add(confirm_, 1, wxEXPAND);
 
   auto* btns = new wxBoxSizer(wxHORIZONTAL);
@@ -788,25 +1352,45 @@ CommandDialog::CommandDialog(wxWindow* parent, const Command& command, const std
   sync_cd_ui();
   server_->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { fill_groups(); });
   cd_before_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { sync_cd_ui(); });
-  preset_->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) {
-    auto chosen = std::string(preset_->GetValue().utf8_string());
-    for (const auto& p : presets_) {
-      if (p.name == chosen) {
-        name_->SetValue(wxString::FromUTF8(p.name));
-        comment_->SetValue(wxString::FromUTF8(p.comment));
-        timeout_->SetValue(std::to_wstring(p.timeout_sec));
-        login_->SetValue(p.login_shell);
-        text_->SetValue(wxString::FromUTF8(p.command));
-        if (!p.working_dir.empty()) {
-          working_dir_->SetValue(wxString::FromUTF8(p.working_dir));
-          cd_before_->SetValue(true);
-        }
-        sync_cd_ui();
-        break;
-      }
-    }
-  });
+  preset_->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { apply_preset_choice(); });
   save->Bind(wxEVT_BUTTON, &CommandDialog::on_ok, this);
+}
+
+void CommandDialog::apply_preset_choice() {
+  auto chosen = std::string(preset_->GetValue().utf8_string());
+  const PresetTemplate* tmpl = nullptr;
+  for (const auto& p : presets_) {
+    if (p.name == chosen) {
+      tmpl = &p;
+      break;
+    }
+  }
+  if (!tmpl) return;
+
+  std::string app = kDefaultAppDir;
+  std::string branch = kDefaultBranch;
+  std::string pm2 = kDefaultPm2;
+  const auto server_name = trim(std::string(server_->GetValue().utf8_string()));
+  for (const auto& s : servers_) {
+    if (s.name == server_name) {
+      if (!s.app_dir.empty()) app = s.app_dir;
+      if (!s.git_branch.empty()) branch = s.git_branch;
+      if (!s.pm2_name.empty()) pm2 = s.pm2_name;
+      break;
+    }
+  }
+  auto exp = expand_preset(*tmpl, app, branch, pm2);
+  name_->SetValue(wxString::FromUTF8(exp.name));
+  comment_->SetValue(wxString::FromUTF8(exp.comment));
+  timeout_->SetValue(std::to_wstring(exp.timeout_sec));
+  login_->SetValue(exp.login_shell);
+  confirm_->SetValue(exp.confirm_before_run);
+  text_->SetValue(wxString::FromUTF8(exp.command));
+  if (!exp.working_dir.empty()) {
+    working_dir_->SetValue(wxString::FromUTF8(exp.working_dir));
+    cd_before_->SetValue(true);
+  }
+  sync_cd_ui();
 }
 
 void CommandDialog::fill_groups() {
@@ -1069,15 +1653,85 @@ void BundleDialog::on_ok(wxCommandEvent&) {
   EndModal(wxID_OK);
 }
 
+ForgotMasterAction ask_forgot_master_password(wxWindow* parent) {
+  class Dlg : public PositionedDialog {
+   public:
+    ForgotMasterAction choice = ForgotMasterAction::Cancel;
+    explicit Dlg(wxWindow* parent)
+        : PositionedDialog(parent, L"Забыли мастер-пароль?", wxSize(520, 360)) {
+      auto* body = new wxPanel(this);
+      auto* intro = new wxStaticText(
+          body, wxID_ANY,
+          L"Восстановить фразу нельзя. Можно сбросить хранилище и задать новый мастер-пароль "
+          L"или продолжить без него.");
+      intro->Wrap(FromDIP(460));
+
+      auto* keep = make_button(body, L"Оставить данные без паролей…", BtnIcon::Save);
+      auto* keep_hint = new wxStaticText(
+          body, wxID_ANY,
+          L"VPS, команды, связки, задания резерва и настройки останутся. Пароли VPS и пароли БД "
+          L"в резервах будут стёрты — их нужно ввести заново. Пути к SSH-ключам сохранятся. "
+          L"Затем можно задать новый мастер-пароль или продолжить без него.");
+      keep_hint->Wrap(FromDIP(460));
+      keep_hint->SetName(L"muted");
+      keep_hint->SetForegroundColour(Theme::muted());
+
+      auto* full = make_button(body, L"Полный сброс…", BtnIcon::Trash);
+      auto* full_hint = new wxStaticText(
+          body, wxID_ANY,
+          L"Удалятся все VPS, команды, связки, задания резерва и настройки. Чистый старт. "
+          L"Журнал запусков и замеры состояния не трогаем. Затем — новый мастер-пароль или без него.");
+      full_hint->Wrap(FromDIP(460));
+      full_hint->SetName(L"muted");
+      full_hint->SetForegroundColour(Theme::muted());
+
+      auto* cancel = make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL);
+      auto* btns = new wxBoxSizer(wxHORIZONTAL);
+      btns->AddStretchSpacer();
+      btns->Add(cancel);
+
+      auto* root = new wxBoxSizer(wxVERTICAL);
+      root->Add(intro, 0, wxEXPAND | wxALL, 16);
+      root->Add(keep, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
+      root->Add(keep_hint, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+      root->AddSpacer(FromDIP(12));
+      root->Add(full, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
+      root->Add(full_hint, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+      root->AddStretchSpacer();
+      root->Add(btns, 0, wxEXPAND | wxALL, 16);
+      body->SetSizer(root);
+      auto* outer = new wxBoxSizer(wxVERTICAL);
+      outer->Add(body, 1, wxEXPAND);
+      SetSizer(outer);
+      apply_dark(this);
+      outer->SetSizeHints(this);
+
+      keep->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        choice = ForgotMasterAction::KeepData;
+        EndModal(wxID_OK);
+      });
+      full->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        choice = ForgotMasterAction::FullReset;
+        EndModal(wxID_OK);
+      });
+    }
+  };
+  Dlg dlg(parent);
+  if (dlg.ShowModal() != wxID_OK) return ForgotMasterAction::Cancel;
+  return dlg.choice;
+}
+
 MasterPasswordDialog::MasterPasswordDialog(wxWindow* parent, Config& config, SessionVault& vault)
-    : PositionedDialog(parent, L"Мастер-пароль", wxSize(480, 280)),
+    : PositionedDialog(parent, L"Мастер-пароль", wxSize(480, config.has_vault ? 320 : 360)),
       config_(config),
       vault_(vault),
       setup_(!config.has_vault) {
   auto* body = new wxPanel(this);
   auto* intro = new wxStaticText(
       body, wxID_ANY,
-      setup_ ? L"Задайте мастер-пароль. Им шифруются пароли VPS.\nБез него конфиг нельзя расшифровать — восстановить фразу нельзя."
+      setup_ ? L"Задайте мастер-пароль — им шифруются пароли VPS. Фразу восстановить нельзя.\n"
+               L"Можно продолжить без него: пароли сохранятся через защиту Windows (DPAPI); "
+               L"мастер-пароль можно включить позже в Настройках."
              : L"Введите мастер-пароль, чтобы открыть сохранённые пароли VPS.");
   intro->Wrap(420);
   auto* form = new wxFlexGridSizer(3, 2, 8, 8);
@@ -1101,6 +1755,21 @@ MasterPasswordDialog::MasterPasswordDialog(wxWindow* parent, Config& config, Ses
   error_->SetName(L"error");
   error_->SetForegroundColour(Theme::err());
   auto* btns = new wxBoxSizer(wxHORIZONTAL);
+  if (!setup_) {
+    auto* forgot = make_button(body, L"Забыл мастер-пароль…", BtnIcon::Key);
+    forgot->Bind(wxEVT_BUTTON, &MasterPasswordDialog::on_forgot, this);
+    btns->Add(forgot, 0, wxRIGHT, 8);
+  } else {
+    auto* skip = make_button(body, L"Без мастер-пароля", BtnIcon::Cancel);
+    skip->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+      config_.settings.no_master_password = true;
+      config_.has_vault = false;
+      config_.needs_migration = false;
+      ok = true;
+      EndModal(kIdMasterPasswordSkip);
+    });
+    btns->Add(skip, 0, wxRIGHT, 8);
+  }
   btns->AddStretchSpacer();
   continue_btn_ = accent_button(body, L"Продолжить", BtnIcon::Check);
   btns->Add(continue_btn_, 0, wxRIGHT, 8);
@@ -1133,6 +1802,66 @@ void MasterPasswordDialog::refresh_lockout() {
   continue_btn_->Enable(true);
 }
 
+void MasterPasswordDialog::on_forgot(wxCommandEvent&) {
+  const auto action = ask_forgot_master_password(this);
+  if (action == ForgotMasterAction::Cancel) return;
+
+  if (action == ForgotMasterAction::KeepData) {
+    if (!ask_confirm(
+            this, L"Стереть пароли",
+            L"Мастер-пароль восстановить нельзя.\n\n"
+            L"Будут безвозвратно стёрты все сохранённые пароли VPS и пароли БД в заданиях резерва. "
+            L"Список серверов, команды, связки, настройки и пути к SSH-ключам останутся.\n\n"
+            L"После этого можно задать новый мастер-пароль или продолжить без него, "
+            L"и заново ввести пароли серверов (или полагаться на ключи).",
+            L"Стереть пароли", false, BtnIcon::Key)) {
+      return;
+    }
+    if (!ask_confirm(this, L"Подтверждение",
+                     L"Пароли будут удалены из конфига. Продолжить?", L"Продолжить", false)) {
+      return;
+    }
+    try {
+      clear_config_secrets(config_);
+      wipe_secrets_from_config_file();
+      record_success();
+      vault_.lock();
+    } catch (const std::exception& exc) {
+      wxMessageBox(L"Не удалось сбросить пароли: " + wxString::FromUTF8(exc.what()), L"Мастер-пароль",
+                   wxOK | wxICON_ERROR, this);
+      return;
+    }
+    EndModal(kIdMasterPasswordReset);
+    return;
+  }
+
+  if (!ask_confirm(
+          this, L"Полный сброс",
+          L"Будут удалены все VPS, команды, группы, связки, задания резерва и настройки приложения. "
+          L"Это нельзя отменить.\n\n"
+          L"Журнал запусков и замеры состояния останутся в папке данных.\n\n"
+          L"Затем можно задать новый мастер-пароль или продолжить без него.",
+          L"Сбросить всё", false, BtnIcon::Trash)) {
+    return;
+  }
+  if (!ask_confirm(this, L"Последнее подтверждение",
+                   L"Точно удалить весь конфиг FaTTY и начать с нуля?", L"Удалить всё", false,
+                   BtnIcon::Trash)) {
+    return;
+  }
+  try {
+    reset_config_fresh(config_);
+    delete_config_file();
+    record_success();
+    vault_.lock();
+  } catch (const std::exception& exc) {
+    wxMessageBox(L"Не удалось сбросить конфиг: " + wxString::FromUTF8(exc.what()), L"Мастер-пароль",
+                 wxOK | wxICON_ERROR, this);
+    return;
+  }
+  EndModal(kIdMasterPasswordReset);
+}
+
 void MasterPasswordDialog::on_submit(wxCommandEvent&) {
   auto password = std::string(pw_->GetValue().utf8_string());
   error_->SetLabel(L"");
@@ -1153,6 +1882,8 @@ void MasterPasswordDialog::on_submit(wxCommandEvent&) {
       auto meta = vault_.create(password);
       config_.vault = meta;
       config_.has_vault = true;
+      config_.settings.no_master_password = false;
+      config_.needs_migration = false;
     } else {
       if (!vault_.unlock(password, config_.vault)) {
         error_->SetLabel(wxString::FromUTF8(record_failed_attempt(config_.settings)));
@@ -1243,76 +1974,443 @@ void ChangeMasterDialog::on_submit(wxCommandEvent&) {
   EndModal(wxID_OK);
 }
 
-ImportApply ask_import_mode(wxWindow* parent, const wxString& filename) {
-  class Dlg : public wxDialog {
+CreateMasterDialog::CreateMasterDialog(wxWindow* parent, Config& config, SessionVault& vault, bool allow_short)
+    : PositionedDialog(parent, L"Задать мастер-пароль", wxSize(460, 300)),
+      config_(config),
+      vault_(vault),
+      allow_short_(allow_short) {
+  auto* body = new wxPanel(this);
+  auto* intro = new wxStaticText(
+      body, wxID_ANY,
+      L"Пароли VPS будут перешифрованы мастер-паролем вместо защиты Windows (DPAPI).\n"
+      L"Фразу восстановить нельзя.");
+  intro->Wrap(400);
+  auto* form = new wxFlexGridSizer(2, 2, 8, 8);
+  form->AddGrowableCol(1);
+  neu_ = labeled_entry(body, form, L"Мастер-пароль", L"", wxTE_PASSWORD);
+  neu2_ = labeled_entry(body, form, L"Ещё раз", L"", wxTE_PASSWORD);
+  error_ = new wxStaticText(body, wxID_ANY, L"");
+  error_->SetName(L"error");
+  error_->SetForegroundColour(Theme::err());
+  auto* btns = new wxBoxSizer(wxHORIZONTAL);
+  btns->AddStretchSpacer();
+  auto* go = accent_button(body, L"Создать", BtnIcon::Key);
+  btns->Add(go, 0, wxRIGHT, 8);
+  btns->Add(make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL));
+  go->SetDefault();
+  auto* root = new wxBoxSizer(wxVERTICAL);
+  root->Add(intro, 0, wxALL, 16);
+  root->Add(form, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
+  root->Add(error_, 0, wxALL, 16);
+  root->Add(btns, 0, wxEXPAND | wxALL, 16);
+  body->SetSizer(root);
+  auto* outer = new wxBoxSizer(wxVERTICAL);
+  outer->Add(body, 1, wxEXPAND);
+  SetSizer(outer);
+  apply_dark(this);
+  go->Bind(wxEVT_BUTTON, &CreateMasterDialog::on_submit, this);
+}
+
+void CreateMasterDialog::on_submit(wxCommandEvent&) {
+  auto new_pw = std::string(neu_->GetValue().utf8_string());
+  error_->SetLabel(L"");
+  if (new_pw != std::string(neu2_->GetValue().utf8_string())) {
+    error_->SetLabel(L"Пароли не совпадают.");
+    return;
+  }
+  int min_len = allow_short_ ? kMinPasswordLenRelaxed : kMinPasswordLen;
+  if (static_cast<int>(new_pw.size()) < min_len) {
+    error_->SetLabel(wxString::Format(L"Пароль не короче %d символов.", min_len));
+    return;
+  }
+  if (allow_short_ && static_cast<int>(new_pw.size()) < kMinPasswordLen) {
+    if (!ask_confirm(this, L"Мастер-пароль",
+                     wxString::Format(L"Пароль короче %d символов — его проще подобрать.", kMinPasswordLen),
+                     L"Всё равно сохранить", false)) {
+      return;
+    }
+  }
+  try {
+    auto meta = vault_.create(new_pw, min_len);
+    config_.vault = meta;
+    config_.has_vault = true;
+    config_.settings.no_master_password = false;
+    config_.needs_migration = false;
+  } catch (const VaultError& exc) {
+    error_->SetLabel(wxString::FromUTF8(exc.what()));
+    return;
+  }
+  ok = true;
+  neu_->Clear();
+  neu2_->Clear();
+  EndModal(wxID_OK);
+}
+
+bool confirm_windows_password(wxWindow* parent, const wxString& reason) {
+  void* hwnd = nullptr;
+#ifdef __WXMSW__
+  if (parent) hwnd = parent->GetHandle();
+#endif
+  std::wstring msg =
+      reason.empty() ? std::wstring(L"Подтвердите учётную запись Windows, чтобы показать пароль.")
+                     : reason.ToStdWstring();
+  if (!confirm_windows_user(hwnd, msg)) {
+    wxMessageBox(L"Не удалось подтвердить учётную запись Windows.", L"Пароль VPS",
+                 wxOK | wxICON_WARNING, parent);
+    return false;
+  }
+  return true;
+}
+
+bool confirm_master_password(wxWindow* parent, SessionVault& vault, Config& config, const wxString& reason) {
+  if (!config.has_vault || !vault.meta()) {
+    wxMessageBox(L"Хранилище мастер-пароля не настроено.", L"Мастер-пароль", wxOK | wxICON_WARNING, parent);
+    return false;
+  }
+
+  class ConfirmMasterDialog : public PositionedDialog {
    public:
-    ImportApply mode = ImportApply::Cancel;
-    explicit Dlg(wxWindow* parent, const wxString& filename) : wxDialog(parent, wxID_ANY, L"Импорт") {
-      bind_escape_close(this);
+    ConfirmMasterDialog(wxWindow* parent, SessionVault& vault, Config& config, const wxString& reason)
+        : PositionedDialog(parent, L"Мастер-пароль", wxSize(420, 220)), vault_(vault), config_(config) {
       auto* body = new wxPanel(this);
-      auto* msg = new wxStaticText(
-          body, wxID_ANY,
-          L"Добавить — новые VPS и команды присоединяются к текущим.\n"
-          L"Заменить всё — текущие VPS, команды, группы и связки удаляются и берутся из файла.");
-      msg->Wrap(FromDIP(460));
-      auto* file = new wxStaticText(body, wxID_ANY, filename);
-      file->SetName(L"muted");
-
-      auto* replace = make_button(body, L"Заменить всё", BtnIcon::Trash);
-      auto* merge = accent_button(body, L"Добавить к текущим", BtnIcon::Import);
-      auto* cancel = make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL);
-      merge->SetDefault();
-
+      wxString intro_text =
+          reason.empty() ? wxString(L"Введите мастер-пароль, чтобы продолжить.") : reason;
+      auto* intro = new wxStaticText(body, wxID_ANY, intro_text);
+      intro->Wrap(380);
+      auto* form = new wxFlexGridSizer(1, 2, 8, 8);
+      form->AddGrowableCol(1);
+      form->Add(new wxStaticText(body, wxID_ANY, L"Мастер-пароль"), 0, wxALIGN_CENTER_VERTICAL);
+      pw_ = new wxTextCtrl(body, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxTE_PASSWORD);
+      style_text(pw_);
+      form->Add(pw_, 1, wxEXPAND);
+      error_ = new wxStaticText(body, wxID_ANY, L"");
+      error_->SetName(L"error");
+      error_->SetForegroundColour(Theme::err());
       auto* btns = new wxBoxSizer(wxHORIZONTAL);
-      btns->Add(replace, 0, wxALIGN_CENTER_VERTICAL);
       btns->AddStretchSpacer();
-      btns->Add(merge, 0, wxRIGHT, 8);
-      btns->Add(cancel, 0);
-
+      auto* go = accent_button(body, L"Продолжить", BtnIcon::Check);
+      btns->Add(go, 0, wxRIGHT, 8);
+      btns->Add(make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL));
+      go->SetDefault();
       auto* root = new wxBoxSizer(wxVERTICAL);
-      root->Add(msg, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
-      root->Add(file, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+      root->Add(intro, 0, wxALL, 16);
+      root->Add(form, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
+      root->Add(error_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
       root->Add(btns, 0, wxEXPAND | wxALL, 16);
       body->SetSizer(root);
       auto* outer = new wxBoxSizer(wxVERTICAL);
       outer->Add(body, 1, wxEXPAND);
       SetSizer(outer);
       apply_dark(this);
-      outer->SetSizeHints(this);
-      if (parent) CentreOnParent();
-
-      replace->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-        mode = ImportApply::Replace;
-        EndModal(wxID_OK);
-      });
-      merge->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-        mode = ImportApply::Merge;
-        EndModal(wxID_OK);
-      });
+      go->Bind(wxEVT_BUTTON, &ConfirmMasterDialog::on_submit, this);
+      refresh_lockout();
     }
+
+    bool ok = false;
+
+   private:
+    void refresh_lockout() {
+      auto msg = lockout_message(config_.settings);
+      if (!msg.empty()) {
+        error_->SetLabel(wxString::FromUTF8(msg));
+        pw_->Enable(false);
+        return;
+      }
+      error_->SetLabel(L"");
+      pw_->Enable(true);
+    }
+
+    void on_submit(wxCommandEvent&) {
+      auto blocked = lockout_message(config_.settings);
+      if (!blocked.empty()) {
+        error_->SetLabel(wxString::FromUTF8(blocked));
+        refresh_lockout();
+        return;
+      }
+      auto password = std::string(pw_->GetValue().utf8_string());
+      pw_->Clear();
+      if (!vault_.meta() || !vault_.unlock(password, *vault_.meta())) {
+        error_->SetLabel(wxString::FromUTF8(record_failed_attempt(config_.settings)));
+        refresh_lockout();
+        return;
+      }
+      record_success();
+      ok = true;
+      EndModal(wxID_OK);
+    }
+
+    SessionVault& vault_;
+    Config& config_;
+    wxTextCtrl* pw_{};
+    wxStaticText* error_{};
   };
 
-  Dlg dlg(parent, filename);
-  if (dlg.ShowModal() != wxID_OK) return ImportApply::Cancel;
-  return dlg.mode;
+  ConfirmMasterDialog dlg(parent, vault, config, reason);
+  return dlg.ShowModal() == wxID_OK && dlg.ok;
 }
 
-ExportChoice ask_export_options(wxWindow* parent) {
-  class Dlg : public wxDialog {
+void show_revealed_password(wxWindow* parent, const wxString& title, const std::string& password) {
+  class RevealPasswordDialog : public PositionedDialog {
+   public:
+    RevealPasswordDialog(wxWindow* parent, const wxString& title, const std::string& password)
+        : PositionedDialog(parent, title, wxSize(440, 200)), password_(password) {
+      auto* body = new wxPanel(this);
+      auto* intro =
+          new wxStaticText(body, wxID_ANY, L"Пароль виден только в этом окне. Скопируйте при необходимости.");
+      intro->Wrap(400);
+      intro->SetName(L"muted");
+      intro->SetForegroundColour(Theme::muted());
+      pw_ = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(password), wxDefaultPosition, wxDefaultSize,
+                           wxTE_READONLY | wxTE_PASSWORD);
+      style_text(pw_);
+      auto* show = new ThemedCheckBox(body, wxID_ANY, L"показать");
+      auto* pwrow = new wxBoxSizer(wxHORIZONTAL);
+      pwrow->Add(pw_, 1, wxEXPAND);
+      pwrow->Add(show, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, 8);
+      copied_ = new wxStaticText(body, wxID_ANY, L"");
+      copied_->SetName(L"muted");
+      copied_->SetForegroundColour(Theme::muted());
+      auto* btns = new wxBoxSizer(wxHORIZONTAL);
+      btns->AddStretchSpacer();
+      auto* copy = accent_button(body, L"Копировать", BtnIcon::Copy);
+      btns->Add(copy, 0, wxRIGHT, 8);
+      btns->Add(make_button(body, L"Закрыть", BtnIcon::Cancel, wxID_CANCEL));
+      copy->SetDefault();
+      auto* root = new wxBoxSizer(wxVERTICAL);
+      root->Add(intro, 0, wxEXPAND | wxALL, 16);
+      root->Add(pwrow, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
+      root->Add(copied_, 0, wxLEFT | wxRIGHT | wxTOP, 12);
+      root->Add(btns, 0, wxEXPAND | wxALL, 16);
+      body->SetSizer(root);
+      auto* outer = new wxBoxSizer(wxVERTICAL);
+      outer->Add(body, 1, wxEXPAND);
+      SetSizer(outer);
+      apply_dark(this);
+
+      show->Bind(wxEVT_CHECKBOX, [this, show](wxCommandEvent&) {
+#ifdef __WXMSW__
+        auto hwnd = static_cast<HWND>(pw_->GetHWND());
+        SendMessageW(hwnd, EM_SETPASSWORDCHAR, show->GetValue() ? 0 : 0x25CF, 0);
+        pw_->Refresh();
+#else
+        (void)show;
+#endif
+      });
+      copy->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (wxTheClipboard->Open()) {
+          wxTheClipboard->SetData(new wxTextDataObject(wxString::FromUTF8(password_)));
+          wxTheClipboard->Close();
+          copied_->SetLabel(L"Скопировано в буфер обмена.");
+        }
+      });
+    }
+
+    ~RevealPasswordDialog() override { wipe(); }
+
+    void EndModal(int retCode) override {
+      wipe();
+      PositionedDialog::EndModal(retCode);
+    }
+
+   private:
+    void wipe() {
+      if (pw_) pw_->Clear();
+      if (!password_.empty()) {
+        std::fill(password_.begin(), password_.end(), '\0');
+        password_.clear();
+      }
+    }
+
+    std::string password_;
+    wxTextCtrl* pw_{};
+    wxStaticText* copied_{};
+  };
+
+  RevealPasswordDialog dlg(parent, title, password);
+  dlg.ShowModal();
+}
+
+ImportChoice ask_import_options(wxWindow* parent, const wxString& filename,
+                                const std::vector<ExportServerInfo>& servers, bool has_settings) {
+  class Dlg : public PositionedDialog {
+   public:
+    ImportApply mode = ImportApply::Cancel;
+    bool settings = true;
+    std::vector<std::pair<std::string, std::string>> selected;
+    Dlg(wxWindow* parent, const wxString& filename, const std::vector<ExportServerInfo>& servers,
+        bool has_settings)
+        : PositionedDialog(parent, L"Импорт", wxSize(560, 520)), servers_(servers) {
+      auto* body = new wxPanel(this);
+      auto* msg = new wxStaticText(
+          body, wxID_ANY,
+          L"Отметьте, что импортировать. «Добавить» — только новые; «Заменить всё» — текущие VPS, "
+          L"команды, группы и связки удаляются и берутся из выбранного.");
+      msg->Wrap(FromDIP(500));
+      auto* file = new wxStaticText(body, wxID_ANY, filename);
+      file->SetName(L"muted");
+      file->SetForegroundColour(Theme::muted());
+
+      auto* list_label = new wxStaticText(body, wxID_ANY, L"VPS в файле");
+      scroll_ = new wxScrolledWindow(body, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxBORDER_SIMPLE);
+      scroll_->SetScrollRate(0, FromDIP(12));
+      scroll_->SetMinSize(FromDIP(wxSize(-1, 220)));
+      auto* list_sizer = new wxBoxSizer(wxVERTICAL);
+      for (const auto& s : servers_) {
+        wxString line = wxString::FromUTF8(s.name + "  —  " + s.host);
+        line += wxString::Format(L"   (команд: %d, групп: %d, связок: %d", s.command_count, s.group_count,
+                                 s.bundle_count);
+        if (s.has_password) line += L", пароль";
+        line += L")";
+        auto* cb = new ThemedCheckBox(scroll_, wxID_ANY, line);
+        cb->SetValue(true);
+        list_sizer->Add(cb, 0, wxEXPAND | wxBOTTOM, 4);
+        checks_.push_back(cb);
+      }
+      if (servers_.empty()) {
+        auto* empty = new wxStaticText(scroll_, wxID_ANY, L"В файле нет VPS.");
+        empty->SetName(L"muted");
+        empty->SetForegroundColour(Theme::muted());
+        list_sizer->Add(empty, 0, wxALL, 8);
+      }
+      scroll_->SetSizer(list_sizer);
+
+      auto* sel_row = new wxBoxSizer(wxHORIZONTAL);
+      auto* all = make_button(body, L"Выбрать все", BtnIcon::None);
+      auto* none = make_button(body, L"Снять все", BtnIcon::None);
+      sel_row->Add(all, 0, wxRIGHT, 8);
+      sel_row->Add(none);
+
+      settings_ = new ThemedCheckBox(body, wxID_ANY, L"Импортировать настройки приложения");
+      settings_->SetValue(has_settings);
+      settings_->Enable(has_settings);
+      if (!has_settings) {
+        settings_->SetLabel(L"Настройки приложения в файле отсутствуют");
+      }
+
+      auto* replace = make_button(body, L"Заменить всё", BtnIcon::Trash);
+      auto* merge = accent_button(body, L"Добавить к текущим", BtnIcon::Import);
+      auto* cancel = make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL);
+      merge->SetDefault();
+      auto* btns = new wxBoxSizer(wxHORIZONTAL);
+      btns->Add(replace, 0, wxALIGN_CENTER_VERTICAL);
+      btns->AddStretchSpacer();
+      btns->Add(merge, 0, wxRIGHT, 8);
+      btns->Add(cancel);
+
+      auto* root = new wxBoxSizer(wxVERTICAL);
+      root->Add(msg, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+      root->Add(file, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
+      root->Add(list_label, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 14);
+      root->Add(scroll_, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
+      root->Add(sel_row, 0, wxLEFT | wxRIGHT | wxTOP, 8);
+      root->Add(settings_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+      root->Add(btns, 0, wxEXPAND | wxALL, 16);
+      body->SetSizer(root);
+      auto* outer = new wxBoxSizer(wxVERTICAL);
+      outer->Add(body, 1, wxEXPAND);
+      SetSizer(outer);
+      apply_dark(this);
+
+      auto set_all = [this](bool on) {
+        for (auto* cb : checks_) cb->SetValue(on);
+      };
+      all->Bind(wxEVT_BUTTON, [set_all](wxCommandEvent&) { set_all(true); });
+      none->Bind(wxEVT_BUTTON, [set_all](wxCommandEvent&) { set_all(false); });
+      replace->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { finish(ImportApply::Replace); });
+      merge->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { finish(ImportApply::Merge); });
+    }
+
+   private:
+    void finish(ImportApply apply_mode) {
+      selected.clear();
+      for (std::size_t i = 0; i < checks_.size(); ++i) {
+        if (checks_[i]->GetValue()) {
+          selected.emplace_back(servers_[i].name, servers_[i].host);
+        }
+      }
+      settings = settings_->IsEnabled() && settings_->GetValue();
+      if (selected.empty() && !settings) {
+        wxMessageBox(L"Ничего не выбрано.", L"Импорт", wxOK | wxICON_WARNING, this);
+        return;
+      }
+      if (selected.empty() && apply_mode == ImportApply::Replace) {
+        if (!ask_confirm(this, L"Импорт",
+                         L"Не выбран ни один VPS. «Заменить всё» удалит текущие VPS, команды, группы и "
+                         L"связки без замены из файла.",
+                         L"Заменить всё", false, BtnIcon::Trash)) {
+          return;
+        }
+      }
+      mode = apply_mode;
+      EndModal(wxID_OK);
+    }
+
+    std::vector<ExportServerInfo> servers_;
+    std::vector<ThemedCheckBox*> checks_;
+    wxScrolledWindow* scroll_{};
+    ThemedCheckBox* settings_{};
+  };
+
+  ImportChoice out;
+  Dlg dlg(parent, filename, servers, has_settings);
+  dlg.setup_layout(nullptr, "import_preview", true, {});
+  if (dlg.ShowModal() != wxID_OK) return out;
+  out.accepted = true;
+  out.mode = dlg.mode;
+  out.settings = dlg.settings;
+  out.servers = std::move(dlg.selected);
+  return out;
+}
+
+ExportChoice ask_export_options(wxWindow* parent, const Config& config, const std::string& preselect_server_id) {
+  class Dlg : public PositionedDialog {
    public:
     bool secrets = false;
     bool settings = true;
-    explicit Dlg(wxWindow* parent) : wxDialog(parent, wxID_ANY, L"Экспорт") {
-      bind_escape_close(this);
+    std::vector<std::string> server_ids;
+    Dlg(wxWindow* parent, const Config& config, const std::string& preselect)
+        : PositionedDialog(parent, L"Экспорт", wxSize(540, 520)), config_(config) {
       auto* body = new wxPanel(this);
-      auto* msg = new wxStaticText(body, wxID_ANY, L"Пароли в файл не попадают, пока это не отмечено.");
-      msg->Wrap(FromDIP(440));
+      auto* msg = new wxStaticText(
+          body, wxID_ANY, L"Отметьте VPS для экспорта. Пароли в файл не попадают, пока это не отмечено.");
+      msg->Wrap(FromDIP(480));
+
+      auto* list_label = new wxStaticText(body, wxID_ANY, L"VPS");
+      scroll_ = new wxScrolledWindow(body, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL | wxBORDER_SIMPLE);
+      scroll_->SetScrollRate(0, FromDIP(12));
+      scroll_->SetMinSize(FromDIP(wxSize(-1, 220)));
+      auto* list_sizer = new wxBoxSizer(wxVERTICAL);
+      const bool narrow = !preselect.empty();
+      for (const auto& s : config_.servers) {
+        wxString line = wxString::FromUTF8(s.name + "  —  " + s.host);
+        if (s.archived) line += L"  (архив)";
+        auto* cb = new ThemedCheckBox(scroll_, wxID_ANY, line);
+        cb->SetValue(narrow ? s.id == preselect : true);
+        list_sizer->Add(cb, 0, wxEXPAND | wxBOTTOM, 4);
+        checks_.push_back(cb);
+        ids_.push_back(s.id);
+      }
+      if (config_.servers.empty()) {
+        auto* empty = new wxStaticText(scroll_, wxID_ANY, L"Нет VPS для экспорта.");
+        empty->SetName(L"muted");
+        empty->SetForegroundColour(Theme::muted());
+        list_sizer->Add(empty, 0, wxALL, 8);
+      }
+      scroll_->SetSizer(list_sizer);
+
+      auto* sel_row = new wxBoxSizer(wxHORIZONTAL);
+      auto* all = make_button(body, L"Выбрать все", BtnIcon::None);
+      auto* none = make_button(body, L"Снять все", BtnIcon::None);
+      sel_row->Add(all, 0, wxRIGHT, 8);
+      sel_row->Add(none);
+
       secrets_ = new ThemedCheckBox(body, wxID_ANY, L"Включить пароли VPS — в файле они будут открытым текстом");
       settings_ = new ThemedCheckBox(body, wxID_ANY, L"Включить настройки приложения");
-      settings_->SetValue(true);
+      settings_->SetValue(!narrow);
       auto* warn = new wxStaticText(body, wxID_ANY, L"");
       warn->SetName(L"error");
-      warn->Wrap(FromDIP(440));
+      warn->SetForegroundColour(Theme::err());
+      warn->Wrap(FromDIP(480));
 
       auto* save = accent_button(body, L"Экспорт", BtnIcon::Export);
       auto* cancel = make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL);
@@ -1324,6 +2422,9 @@ ExportChoice ask_export_options(wxWindow* parent) {
 
       auto* root = new wxBoxSizer(wxVERTICAL);
       root->Add(msg, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+      root->Add(list_label, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+      root->Add(scroll_, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
+      root->Add(sel_row, 0, wxLEFT | wxRIGHT | wxTOP, 8);
       root->Add(secrets_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
       root->Add(settings_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
       root->Add(warn, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
@@ -1333,15 +2434,25 @@ ExportChoice ask_export_options(wxWindow* parent) {
       outer->Add(body, 1, wxEXPAND);
       SetSizer(outer);
       apply_dark(this);
-      outer->SetSizeHints(this);
-      if (parent) CentreOnParent();
 
+      auto set_all = [this](bool on) {
+        for (auto* cb : checks_) cb->SetValue(on);
+      };
+      all->Bind(wxEVT_BUTTON, [set_all](wxCommandEvent&) { set_all(true); });
+      none->Bind(wxEVT_BUTTON, [set_all](wxCommandEvent&) { set_all(false); });
       secrets_->Bind(wxEVT_CHECKBOX, [this, warn](wxCommandEvent& e) {
         warn->SetLabel(e.IsChecked() ? L"Любой, кто откроет файл, увидит пароли." : L"");
         Layout();
-        Fit();
       });
       save->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        server_ids.clear();
+        for (std::size_t i = 0; i < checks_.size(); ++i) {
+          if (checks_[i]->GetValue()) server_ids.push_back(ids_[i]);
+        }
+        if (server_ids.empty()) {
+          wxMessageBox(L"Выберите хотя бы один VPS.", L"Экспорт", wxOK | wxICON_WARNING, this);
+          return;
+        }
         secrets = secrets_->GetValue();
         settings = settings_->GetValue();
         EndModal(wxID_OK);
@@ -1349,16 +2460,26 @@ ExportChoice ask_export_options(wxWindow* parent) {
     }
 
    private:
+    const Config& config_;
+    std::vector<ThemedCheckBox*> checks_;
+    std::vector<std::string> ids_;
+    wxScrolledWindow* scroll_{};
     ThemedCheckBox* secrets_{};
     ThemedCheckBox* settings_{};
   };
 
   ExportChoice out;
-  Dlg dlg(parent);
+  if (config.servers.empty()) {
+    wxMessageBox(L"Нет VPS для экспорта.", L"Экспорт", wxOK | wxICON_INFORMATION, parent);
+    return out;
+  }
+  Dlg dlg(parent, config, preselect_server_id);
+  dlg.setup_layout(nullptr, "export_options", true, {});
   if (dlg.ShowModal() != wxID_OK) return out;
   out.accepted = true;
   out.secrets = dlg.secrets;
   out.settings = dlg.settings;
+  out.server_ids = std::move(dlg.server_ids);
   return out;
 }
 

@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 #include <nlohmann/json.hpp>
 
 namespace fatty {
@@ -58,6 +59,7 @@ json portable_settings(const AppSettings& settings) {
       {"quick_history_per_group", settings.quick_history_per_group},
       {"advance_command_after_run", settings.advance_command_after_run},
       {"allow_short_master_password", settings.allow_short_master_password},
+      {"no_master_password", settings.no_master_password},
       {"master_password_max_attempts", settings.master_password_max_attempts},
       {"master_password_lockout_minutes", settings.master_password_lockout_minutes},
       {"theme", settings.theme},
@@ -112,6 +114,7 @@ void apply_portable_settings(AppSettings& settings, const json& raw) {
   settings.advance_command_after_run = raw.value("advance_command_after_run", settings.advance_command_after_run);
   settings.allow_short_master_password =
       raw.value("allow_short_master_password", settings.allow_short_master_password);
+  settings.no_master_password = raw.value("no_master_password", settings.no_master_password);
   settings.master_password_max_attempts =
       clamp_int(raw.value("master_password_max_attempts", settings.master_password_max_attempts), 0, 100);
   settings.master_password_lockout_minutes =
@@ -169,11 +172,21 @@ std::pair<std::string, std::string> server_key(const std::string& name, const st
   return {to_lower(trim(name)), to_lower(trim(host))};
 }
 
-}  // namespace
+bool server_ids_allow(const std::unordered_set<std::string>& ids, const std::string& id) {
+  return ids.empty() || ids.count(id) != 0;
+}
 
-json build_export_payload(const Config& config, bool include_secrets, bool include_settings) {
+bool keep_has(const std::set<std::pair<std::string, std::string>>& keep, const std::string& name,
+              const std::string& host) {
+  return keep.count(server_key(name, host)) != 0;
+}
+
+json build_export_payload(const Config& config, bool include_secrets, bool include_settings,
+                          const std::vector<std::string>& server_ids) {
+  std::unordered_set<std::string> id_filter(server_ids.begin(), server_ids.end());
   json servers = json::array();
   for (const auto& server : config.servers) {
+    if (!server_ids_allow(id_filter, server.id)) continue;
     json item = {
         {"name", server.name},
         {"host", server.host},
@@ -197,6 +210,7 @@ json build_export_payload(const Config& config, bool include_secrets, bool inclu
         {"created_at", server.created_at},
         {"provider", server.provider},
         {"archived", server.archived},
+        {"general_working_dir", server.general_working_dir},
     };
     if (include_secrets) {
       item["password"] = server.password;
@@ -206,7 +220,7 @@ json build_export_payload(const Config& config, bool include_secrets, bool inclu
   json commands = json::array();
   for (const auto& cmd : config.commands) {
     auto* server = config.server_by_id(cmd.server_id);
-    if (!server) continue;
+    if (!server || !server_ids_allow(id_filter, server->id)) continue;
     std::string group_name;
     if (!cmd.group_id.empty()) {
       if (auto* g = config.group_by_id(cmd.group_id)) group_name = g->name;
@@ -228,17 +242,18 @@ json build_export_payload(const Config& config, bool include_secrets, bool inclu
   json groups = json::array();
   for (const auto& group : config.groups) {
     auto* server = config.server_by_id(group.server_id);
-    if (!server) continue;
+    if (!server || !server_ids_allow(id_filter, server->id)) continue;
     groups.push_back({
         {"server_name", server->name},
         {"server_host", server->host},
         {"name", group.name},
+        {"working_dir", group.working_dir},
     });
   }
   json bundles = json::array();
   for (const auto& bundle : config.bundles) {
     auto* server = config.server_by_id(bundle.server_id);
-    if (!server) continue;
+    if (!server || !server_ids_allow(id_filter, server->id)) continue;
     json steps = json::array();
     for (const auto& cid : bundle.command_ids) {
       auto* cmd = config.command_by_id(cid);
@@ -279,9 +294,72 @@ json build_export_payload(const Config& config, bool include_secrets, bool inclu
   return payload;
 }
 
+}  // namespace
+
 void write_export(const std::filesystem::path& path, const Config& config, bool include_secrets,
-                  bool include_settings) {
-  atomic_write_text(path, build_export_payload(config, include_secrets, include_settings).dump(2));
+                  bool include_settings, const std::vector<std::string>& server_ids) {
+  atomic_write_text(path, build_export_payload(config, include_secrets, include_settings, server_ids).dump(2));
+}
+
+std::vector<ExportServerInfo> list_export_servers(const json& data) {
+  std::vector<ExportServerInfo> out;
+  std::map<std::pair<std::string, std::string>, std::size_t> index;
+  json raw_servers = data.value("servers", json::array());
+  if (raw_servers.is_array()) {
+    for (const auto& raw : raw_servers) {
+      if (!raw.is_object()) continue;
+      ExportServerInfo info;
+      info.name = trim(raw.value("name", ""));
+      info.host = trim(raw.value("host", ""));
+      if (info.name.empty() || info.host.empty()) continue;
+      info.has_password = raw.contains("password") && !trim(raw.value("password", "")).empty();
+      index[server_key(info.name, info.host)] = out.size();
+      out.push_back(std::move(info));
+    }
+  }
+  auto bump = [&](const json& arr, int ExportServerInfo::*field) {
+    if (!arr.is_array()) return;
+    for (const auto& raw : arr) {
+      if (!raw.is_object()) continue;
+      auto key = server_key(raw.value("server_name", ""), raw.value("server_host", ""));
+      auto it = index.find(key);
+      if (it == index.end()) continue;
+      out[it->second].*field += 1;
+    }
+  };
+  bump(data.value("commands", json::array()), &ExportServerInfo::command_count);
+  json raw_groups = data.contains("groups") ? data["groups"] : data.value("folders", json::array());
+  bump(raw_groups, &ExportServerInfo::group_count);
+  bump(data.value("bundles", json::array()), &ExportServerInfo::bundle_count);
+  return out;
+}
+
+json filter_export_servers(json data, const std::vector<std::pair<std::string, std::string>>& keep) {
+  std::set<std::pair<std::string, std::string>> keys;
+  for (const auto& [name, host] : keep) keys.insert(server_key(name, host));
+
+  auto filter_arr = [&](json& arr, bool servers_array) {
+    if (!arr.is_array()) {
+      arr = json::array();
+      return;
+    }
+    json next = json::array();
+    for (auto& raw : arr) {
+      if (!raw.is_object()) continue;
+      std::string name = servers_array ? raw.value("name", "") : raw.value("server_name", "");
+      std::string host = servers_array ? raw.value("host", "") : raw.value("server_host", "");
+      if (!keep_has(keys, name, host)) continue;
+      next.push_back(std::move(raw));
+    }
+    arr = std::move(next);
+  };
+
+  filter_arr(data["servers"], true);
+  filter_arr(data["commands"], false);
+  if (data.contains("groups")) filter_arr(data["groups"], false);
+  if (data.contains("folders")) filter_arr(data["folders"], false);
+  if (data.contains("bundles")) filter_arr(data["bundles"], false);
+  return data;
 }
 
 json read_export(const std::filesystem::path& path) {
@@ -347,6 +425,7 @@ ImportResult import_into_config(Config& config, const json& data, const std::str
       s.created_at = trim(raw.value("created_at", ""));
       s.provider = trim(raw.value("provider", ""));
       s.archived = raw.value("archived", false);
+      s.general_working_dir = trim(raw.value("general_working_dir", ""));
       imported_servers.push_back(std::move(s));
     }
   }
@@ -385,6 +464,7 @@ ImportResult import_into_config(Config& config, const json& data, const std::str
     std::string server_name;
     std::string server_host;
     std::string name;
+    std::string working_dir;
   };
   std::vector<ImpGroup> imported_groups;
   json raw_groups = data.contains("groups") ? data["groups"] : data.value("folders", json::array());
@@ -395,6 +475,7 @@ ImportResult import_into_config(Config& config, const json& data, const std::str
       item.server_name = trim(raw.value("server_name", ""));
       item.server_host = trim(raw.value("server_host", ""));
       item.name = trim(raw.value("name", ""));
+      item.working_dir = trim(raw.value("working_dir", ""));
       if (item.server_name.empty() || item.server_host.empty() || item.name.empty()) continue;
       imported_groups.push_back(std::move(item));
     }
@@ -438,13 +519,18 @@ ImportResult import_into_config(Config& config, const json& data, const std::str
     }
   }
 
-  auto ensure_group = [&](const std::string& server_id, const std::string& name) -> std::string {
+  auto ensure_group = [&](const std::string& server_id, const std::string& name,
+                          const std::string& working_dir = {}) -> std::string {
     auto want = to_lower(trim(name));
     if (want.empty() || server_id.empty()) return "";
-    for (const auto& g : config.groups) {
-      if (g.server_id == server_id && to_lower(trim(g.name)) == want) return g.id;
+    for (auto& g : config.groups) {
+      if (g.server_id == server_id && to_lower(trim(g.name)) == want) {
+        if (g.working_dir.empty() && !trim(working_dir).empty()) g.working_dir = trim(working_dir);
+        return g.id;
+      }
     }
     auto grp = CommandGroup::make_new(server_id, trim(name));
+    grp.working_dir = trim(working_dir);
     auto id = grp.id;
     config.groups.push_back(std::move(grp));
     return id;
@@ -516,7 +602,7 @@ ImportResult import_into_config(Config& config, const json& data, const std::str
     }
     for (const auto& group : imported_groups) {
       auto it = id_by_key.find(server_key(group.server_name, group.server_host));
-      if (it != id_by_key.end()) ensure_group(it->second, group.name);
+      if (it != id_by_key.end()) ensure_group(it->second, group.name, group.working_dir);
     }
     for (auto& item : imported_commands) {
       auto it = id_by_key.find(server_key(item.server_name, item.server_host));
@@ -547,7 +633,7 @@ ImportResult import_into_config(Config& config, const json& data, const std::str
     }
     for (const auto& group : imported_groups) {
       auto it = id_by_key.find(server_key(group.server_name, group.server_host));
-      if (it != id_by_key.end()) ensure_group(it->second, group.name);
+      if (it != id_by_key.end()) ensure_group(it->second, group.name, group.working_dir);
     }
     std::set<std::pair<std::string, std::string>> existing_cmds;
     for (const auto& cmd : config.commands) {

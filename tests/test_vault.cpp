@@ -1,4 +1,5 @@
 #include "tests/test.hpp"
+#include "core/dpapi.hpp"
 #include "core/vault.hpp"
 
 using namespace fatty;
@@ -39,6 +40,16 @@ void test_vault() {
     short_threw = true;
   }
   expect(short_threw, "short password rejected");
+
+#ifdef _WIN32
+  {
+    expect(dpapi_protect("").empty(), "DPAPI empty protect");
+    expect(dpapi_unprotect("").empty(), "DPAPI empty unprotect");
+    const auto token = dpapi_protect("hello-dpapi");
+    expect(!token.empty(), "DPAPI token non-empty");
+    expect(dpapi_unprotect(token) == "hello-dpapi", "DPAPI roundtrip");
+  }
+#endif
 }
 
 }  // namespace fatty::test

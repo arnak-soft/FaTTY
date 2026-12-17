@@ -55,8 +55,21 @@ void test_config_roundtrip() {
   cfg.settings.health_show_load = false;
   cfg.settings.health_show_docker_disks = true;
   cfg.settings.last_seen_version = "1.2.3";
+  {
+    TodoItem todo;
+    todo.id = "todo-1";
+    todo.text = "check backup";
+    todo.done = true;
+    cfg.settings.todos.push_back(todo);
+  }
   cfg.servers[0].health_enabled = false;
   cfg.servers[0].archived = true;
+  cfg.servers[0].general_working_dir = "/home/shared";
+  cfg.servers[0].app_dir = "/var/www/site";
+  cfg.servers[0].git_branch = "develop";
+  cfg.servers[0].pm2_name = "web";
+  cfg.presets = builtin_preset_templates();
+  cfg.presets[0].name = "CustomDeploy";
 
   SessionVault vault;
   vault.create("roundtrip-password");
@@ -66,6 +79,13 @@ void test_config_roundtrip() {
   expect(loaded.servers.size() == 1, "roundtrip server count");
   expect(loaded.servers[0].remote_shell == "sh", "roundtrip server shell");
   expect(loaded.servers[0].archived, "roundtrip server archived");
+  expect(loaded.servers[0].general_working_dir == "/home/shared", "roundtrip general_working_dir");
+  expect(loaded.servers[0].app_dir == "/var/www/site", "roundtrip app_dir");
+  expect(loaded.servers[0].git_branch == "develop", "roundtrip git_branch");
+  expect(loaded.servers[0].pm2_name == "web", "roundtrip pm2_name");
+  expect(loaded.presets.size() == cfg.presets.size(), "roundtrip presets count");
+  expect(loaded.presets[0].name == "CustomDeploy", "roundtrip preset name");
+  expect(loaded.presets[0].command.find("{branch}") != std::string::npos, "roundtrip preset placeholders");
   expect(loaded.groups.size() == 1, "roundtrip group count");
   expect(loaded.groups[0].name == "deploy", "roundtrip group name");
   expect(loaded.commands.size() == 1, "roundtrip command count");
@@ -85,6 +105,10 @@ void test_config_roundtrip() {
   expect(!loaded.settings.health_show_load, "roundtrip hide load");
   expect(loaded.settings.health_show_docker_disks, "roundtrip docker disks");
   expect(loaded.settings.last_seen_version == "1.2.3", "roundtrip last_seen_version");
+  expect(loaded.settings.todos.size() == 1, "roundtrip todos count");
+  expect(loaded.settings.todos[0].id == "todo-1", "roundtrip todo id");
+  expect(loaded.settings.todos[0].text == "check backup", "roundtrip todo text");
+  expect(loaded.settings.todos[0].done, "roundtrip todo done");
 
   nlohmann::json legacy = nlohmann::json::parse(R"({
     "vault": {},
@@ -100,6 +124,71 @@ void test_config_roundtrip() {
   expect(migrated.groups.size() == 1, "legacy folders -> groups");
   expect(migrated.commands[0].group_id == "g1", "legacy folder_id -> group_id");
   expect(migrated.settings.last_group_by_server["s1"] == "g1", "legacy last_folder_by_server");
+
+  {
+    cfg.servers[0].password = "secret-pass";
+    cfg.servers[0].key_path = "C:\\keys\\id_rsa";
+    SessionVault with_secret;
+    with_secret.create("roundtrip-password");
+    save_config_to(cfg, with_secret, path);
+    Config locked = load_config_from(path);
+    expect(locked.has_vault, "vault present before wipe");
+    expect(!locked.servers[0].password_blob.empty(), "password blob before wipe");
+    clear_config_secrets(locked);
+    wipe_secrets_from_config_file(path);
+    expect(!locked.has_vault, "vault cleared in memory");
+    expect(locked.servers[0].password.empty(), "password cleared in memory");
+    expect(locked.servers[0].password_blob.empty(), "blob cleared in memory");
+    expect(locked.servers[0].key_path == "C:\\keys\\id_rsa", "key_path kept after clear");
+    Config after = load_config_from(path);
+    expect(!after.has_vault, "vault removed from file");
+    expect(after.servers.size() == 1, "servers kept after wipe");
+    expect(after.servers[0].password_blob.empty(), "password wiped from file");
+    expect(after.servers[0].key_path == "C:\\keys\\id_rsa", "key_path kept on disk");
+    expect(after.commands.size() == 1, "commands kept after wipe");
+    expect(after.settings.todos.size() == 1, "settings kept after wipe");
+    reset_config_fresh(locked);
+    expect(locked.servers.empty(), "fresh reset clears servers");
+    expect(!locked.presets.empty(), "fresh reset keeps builtin presets");
+    expect(!locked.has_vault, "fresh reset has no vault");
+  }
+
+  {
+    Config no_vault;
+    auto ns = Server::make_new();
+    ns.name = "dpapi-srv";
+    ns.host = "10.0.0.9";
+    ns.username = "root";
+    ns.password = "plain-secret";
+    no_vault.servers.push_back(ns);
+    auto job = BackupJob::make_new(ns.id);
+    job.name = "db";
+    job.db_password = "db-secret";
+    no_vault.backup_jobs.push_back(job);
+    no_vault.settings.no_master_password = true;
+    no_vault.has_vault = false;
+    SessionVault empty_vault;
+    const auto dpapi_path = dir / "no-vault.json";
+    save_config_to(no_vault, empty_vault, dpapi_path);
+    expect(!no_vault.has_vault, "no-vault save keeps has_vault false");
+    expect(no_vault.settings.no_master_password, "no-vault save sets opt-out");
+    expect(!no_vault.needs_migration, "no-vault save clears migration");
+
+    auto raw = nlohmann::json::parse(read_text_file(dpapi_path));
+    expect(!raw.contains("vault"), "no vault key in no-master config");
+    expect(raw["settings"].value("no_master_password", false), "opt-out persisted");
+    expect(raw["servers"][0].value("password_vault", std::string{}) == "", "password_vault empty");
+    expect(!raw["servers"][0].value("password_encrypted", std::string{}).empty(), "DPAPI password stored");
+    expect(!raw["backup_jobs"][0].value("db_password_encrypted", std::string{}).empty(),
+           "DPAPI db password stored");
+
+    Config reloaded = load_config_from(dpapi_path);
+    expect(!reloaded.has_vault, "reload without vault");
+    expect(reloaded.settings.no_master_password, "reload opt-out");
+    expect(!reloaded.needs_migration, "reload no migration when opted out");
+    expect(reloaded.servers[0].password == "plain-secret", "DPAPI password roundtrip");
+    expect(reloaded.backup_jobs[0].db_password == "db-secret", "DPAPI db password roundtrip");
+  }
 
   std::filesystem::remove_all(dir, ec);
 }

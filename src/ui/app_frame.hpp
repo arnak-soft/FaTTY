@@ -17,6 +17,7 @@
 
 #include <wx/button.h>
 #include <wx/frame.h>
+#include <wx/menu.h>
 #include <wx/gauge.h>
 #include <wx/sizer.h>
 #include <wx/splitter.h>
@@ -118,12 +119,20 @@ class AppFrame : public wxFrame {
   void refresh_result_colours();
   void maybe_notify_run_finished(const std::string& title, const std::string& detail, const std::string& status);
   void track_window_state();
+  void flash_quirk_title();
+  void note_successful_run(const std::string& status, const std::string& kind);
+#ifdef __WXMSW__
+  WXLRESULT MSWWindowProc(WXUINT message, WXWPARAM wParam, WXLPARAM lParam) override;
+#endif
   std::string quick_history_key();
   void push_quick_history(const std::string& cmd);
   void reset_quick_history_nav();
   bool navigate_quick_history(int delta);
   void rebuild_extra_tools();
   void show_servers_context_menu(long row);
+  void reveal_selected_server_password();
+  void export_config(const std::string& preselect_server_id = {});
+  void import_config();
   void show_commands_context_menu(long row);
   void show_bundles_context_menu(long row);
   void show_group_tab_context_menu(int tab_index);
@@ -193,6 +202,7 @@ class AppFrame : public wxFrame {
   RoundButton* shell_disconnect_btn_{};
   ThemedCheckBox* shell_automation_cb_{};
   ThemedMenuBar* menu_bar_{};
+  wxMenuItem* master_pw_menu_item_{};
   wxStaticText* shell_status_{};
   struct VpsShell {
     std::unique_ptr<ShellSession> session;
@@ -226,6 +236,8 @@ class AppFrame : public wxFrame {
   HelpWindow* help_window_ = nullptr;
   std::map<std::string, BundleStepsWindow*> bundle_steps_windows_;
   RoundButton* health_btn_ = nullptr;
+  wxTimer title_quirk_timer_;
+  std::string title_before_quirk_;
 };
 
 }  // namespace fatty

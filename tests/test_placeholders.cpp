@@ -1,5 +1,6 @@
 #include "tests/test.hpp"
 #include "core/placeholders.hpp"
+#include "core/presets.hpp"
 #include "core/store.hpp"
 
 #include <map>
@@ -44,6 +45,17 @@ void test_placeholders() {
   expect(ph["ppk"] == "C:\\cache\\key.ppk", "ph ppk");
   expect(ph["ssh_target"] == "deploy@10.0.0.1", "ph ssh_target");
   expect(ph["sftp_url"] == "sftp://deploy:secret@10.0.0.1:2222/", "ph sftp_url");
+
+  {
+    auto builtins = builtin_preset_templates();
+    expect(!builtins.empty(), "builtin presets non-empty");
+    expect(builtins.front().command.find("{branch}") != std::string::npos, "deploy uses {branch}");
+    auto exp = expand_preset(builtins.front(), "/srv/app", "develop", "web");
+    expect(exp.command.find("develop") != std::string::npos, "expand branch");
+    expect(exp.command.find("web") != std::string::npos, "expand pm2");
+    expect(exp.working_dir == "/srv/app", "expand working_dir {app}");
+    expect(expand_preset_text("x{app}y", "/a/", "m", "p") == "x/ay", "trim trailing slash");
+  }
 }
 
 }  // namespace fatty::test

@@ -1,5 +1,6 @@
 #include "ui/run_controller.hpp"
 
+#include "app/quirks.hpp"
 #include "core/util.hpp"
 #include "ui/theme.hpp"
 
@@ -20,7 +21,7 @@ bool RunController::is_occupied() const {
 
 std::string RunController::queue_suffix() const {
   if (run_queue_.empty()) return {};
-  return "  •  очередь: " + std::to_string(run_queue_.size());
+  return "  •  очередь: " + std::to_string(run_queue_.size()) + queue_quirk_suffix(run_queue_.size());
 }
 
 void RunController::clear_run_queue() {

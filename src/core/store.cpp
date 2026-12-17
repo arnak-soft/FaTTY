@@ -107,6 +107,7 @@ constexpr ServerUiColourPair kServerUiPalette[] = {
     {"#34D399", "#047857", "Изумруд"},
     {"#22D3EE", "#0E7490", "Циан"},
     {"#94A3B8", "#475569", "Стальной"},
+    {"#FFB000", "#8B5A00", "Терминальный янтарь 1983"},
 };
 
 }  // namespace
@@ -244,6 +245,10 @@ std::string command_run_working_dir(const Config& config, const Command& command
     if (const auto* g = config.group_by_id(command.group_id)) {
       return trim(g->working_dir);
     }
+    return {};
+  }
+  if (const auto* s = config.server_by_id(command.server_id)) {
+    return trim(s->general_working_dir);
   }
   return {};
 }
@@ -257,6 +262,10 @@ std::string command_display_folder(const Config& config, const Command& command)
       dir = trim(g->working_dir);
       if (!dir.empty()) return dir;
     }
+    return {};
+  }
+  if (const auto* s = config.server_by_id(command.server_id)) {
+    return trim(s->general_working_dir);
   }
   return {};
 }
@@ -696,6 +705,7 @@ Config load_config_from(const std::filesystem::path& path) {
   Config cfg;
   if (!std::filesystem::exists(path)) {
     cfg.needs_migration = true;
+    cfg.presets = builtin_preset_templates();
     return cfg;
   }
   json data;
@@ -713,7 +723,6 @@ Config load_config_from(const std::filesystem::path& path) {
   bool vault_ok = false;
   cfg.vault = parse_vault(data.value("vault", json::object()), vault_ok);
   cfg.has_vault = vault_ok;
-  cfg.needs_migration = !vault_ok;
   for (const auto& raw : data.value("servers", json::array())) {
     Server s;
     s.id = raw.value("id", new_uuid());
@@ -737,21 +746,21 @@ Config load_config_from(const std::filesystem::path& path) {
     s.created_at = trim(raw.value("created_at", ""));
     s.provider = trim(raw.value("provider", ""));
     s.archived = raw.value("archived", false);
+    s.general_working_dir = trim(raw.value("general_working_dir", ""));
+    s.app_dir = trim(raw.value("app_dir", ""));
+    s.git_branch = trim(raw.value("git_branch", ""));
+    s.pm2_name = trim(raw.value("pm2_name", ""));
     const std::string legacy = raw.value("password_encrypted", "");
     if (!vault_ok && !legacy.empty()) {
       try {
         s.password = dpapi_unprotect(legacy);
       } catch (const std::exception& exc) {
-        log_error(std::string("load_config: legacy password: ") + exc.what());
+        log_error(std::string("load_config: DPAPI password: ") + exc.what());
         s.password.clear();
       } catch (...) {
-        log_error("load_config: legacy password: unknown error");
+        log_error("load_config: DPAPI password: unknown error");
         s.password.clear();
       }
-      cfg.needs_migration = true;
-    }
-    if (!legacy.empty()) {
-      cfg.needs_migration = true;
     }
     cfg.servers.push_back(std::move(s));
   }
@@ -831,6 +840,20 @@ Config load_config_from(const std::filesystem::path& path) {
     j.db_name = trim(raw.value("db_name", ""));
     j.db_user = trim(raw.value("db_user", ""));
     j.db_password_blob = raw.value("db_password_vault", "");
+    if (!vault_ok) {
+      const std::string db_enc = raw.value("db_password_encrypted", "");
+      if (!db_enc.empty()) {
+        try {
+          j.db_password = dpapi_unprotect(db_enc);
+        } catch (const std::exception& exc) {
+          log_error(std::string("load_config: DPAPI db_password: ") + exc.what());
+          j.db_password.clear();
+        } catch (...) {
+          log_error("load_config: DPAPI db_password: unknown error");
+          j.db_password.clear();
+        }
+      }
+    }
     j.db_port = clamp_int(raw.value("db_port", 0), 0, 65535);
     j.docker_container = trim(raw.value("docker_container", ""));
     j.dest_kind = backup_dest_from_key(raw.value("dest_kind", std::string("same_vps")));
@@ -871,6 +894,26 @@ Config load_config_from(const std::filesystem::path& path) {
     clamp_backup_job(j);
     if (j.source_server_id.empty()) continue;
     cfg.backup_jobs.push_back(std::move(j));
+  }
+  if (data.contains("presets") && data["presets"].is_array()) {
+    for (const auto& raw : data["presets"]) {
+      if (!raw.is_object()) continue;
+      PresetTemplate t;
+      t.id = raw.value("id", "");
+      if (t.id.empty()) t.id = new_uuid();
+      t.name = trim(raw.value("name", ""));
+      if (t.name.empty()) continue;
+      t.comment = raw.value("comment", "");
+      t.command = raw.value("command", "");
+      t.working_dir = trim(raw.value("working_dir", ""));
+      t.category = normalize_preset_category(raw.value("category", std::string(kPresetCatDeploy)));
+      t.timeout_sec = clamp_int(raw.value("timeout_sec", 180), 1, 86400);
+      t.login_shell = raw.value("login_shell", true);
+      t.confirm_before_run = raw.value("confirm_before_run", true);
+      cfg.presets.push_back(std::move(t));
+    }
+  } else {
+    cfg.presets = builtin_preset_templates();
   }
   json settings_raw = data.value("settings", json::object());
   auto& st = cfg.settings;
@@ -932,6 +975,7 @@ Config load_config_from(const std::filesystem::path& path) {
   st.shell_follow_command_cwd = settings_raw.value("shell_follow_command_cwd", true);
   st.advance_command_after_run = settings_raw.value("advance_command_after_run", true);
   st.allow_short_master_password = settings_raw.value("allow_short_master_password", false);
+  st.no_master_password = settings_raw.value("no_master_password", false);
   st.master_password_max_attempts = json_int(settings_raw, "master_password_max_attempts", 5, 0, 100);
   st.master_password_lockout_minutes = json_int(settings_raw, "master_password_lockout_minutes", 20, 1, 24 * 60);
   st.theme = settings_raw.value("theme", std::string("dark"));
@@ -955,6 +999,20 @@ Config load_config_from(const std::filesystem::path& path) {
     st.workspace_mode = "commands";
   }
   st.backup_show_all_servers = settings_raw.value("backup_show_all_servers", false);
+  if (settings_raw.contains("todos") && settings_raw["todos"].is_array()) {
+    for (const auto& item : settings_raw["todos"]) {
+      if (!item.is_object()) continue;
+      TodoItem t;
+      t.id = trim(item.value("id", ""));
+      if (t.id.empty()) t.id = new_uuid();
+      t.text = clip(trim(item.value("text", "")), 200);
+      if (t.text.empty()) continue;
+      t.done = item.value("done", false);
+      st.todos.push_back(std::move(t));
+    }
+  }
+  st.ok_run_tally = std::max(0, settings_raw.value("ok_run_tally", 0));
+  st.ok_run_100_seen = settings_raw.value("ok_run_100_seen", false);
   if (settings_raw.contains("hosting_providers") && settings_raw["hosting_providers"].is_array()) {
     for (const auto& item : settings_raw["hosting_providers"]) {
       if (!item.is_string()) continue;
@@ -1003,6 +1061,12 @@ Config load_config_from(const std::filesystem::path& path) {
   st.health_show_load = settings_raw.value("health_show_load", true);
   st.health_show_docker = settings_raw.value("health_show_docker", false);
   st.health_show_docker_disks = settings_raw.value("health_show_docker_disks", false);
+  if (vault_ok) {
+    cfg.needs_migration = false;
+    st.no_master_password = false;
+  } else {
+    cfg.needs_migration = !st.no_master_password;
+  }
   return cfg;
 }
 
@@ -1027,16 +1091,24 @@ void save_config(Config& config, SessionVault& vault) {
 }
 
 void save_config_to(Config& config, SessionVault& vault, const std::filesystem::path& path) {
-  if (!vault.unlocked() || vault.meta() == nullptr) {
+  const bool use_vault = vault.unlocked() && vault.meta() != nullptr;
+  if (config.has_vault && !use_vault) {
     throw VaultLocked("Нельзя сохранить конфиг без мастер-пароля");
   }
+  if (!use_vault) {
+    config.settings.no_master_password = true;
+  } else {
+    config.settings.no_master_password = false;
+  }
   json payload;
-  payload["vault"] = {
-      {"kdf", vault.meta()->kdf},
-      {"iterations", vault.meta()->iterations},
-      {"salt", vault.meta()->salt},
-      {"verifier", vault.meta()->verifier},
-  };
+  if (use_vault) {
+    payload["vault"] = {
+        {"kdf", vault.meta()->kdf},
+        {"iterations", vault.meta()->iterations},
+        {"salt", vault.meta()->salt},
+        {"verifier", vault.meta()->verifier},
+    };
+  }
   payload["servers"] = json::array();
   for (auto& s : config.servers) {
     json item = {
@@ -1045,7 +1117,6 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"host", s.host},
         {"port", s.port},
         {"username", s.username},
-        {"password_vault", s.password.empty() ? "" : vault.encrypt_secret(s.password)},
         {"key_path", s.key_path},
         {"remote_shell", normalize_remote_shell(s.remote_shell)},
         {"health_enabled", s.health_enabled},
@@ -1058,9 +1129,20 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"created_at", s.created_at},
         {"provider", s.provider},
         {"archived", s.archived},
+        {"general_working_dir", s.general_working_dir},
+        {"app_dir", s.app_dir},
+        {"git_branch", s.git_branch},
+        {"pm2_name", s.pm2_name},
     };
-    payload["servers"].push_back(item);
-    s.password_blob = item["password_vault"].get<std::string>();
+    if (use_vault) {
+      item["password_vault"] = s.password.empty() ? "" : vault.encrypt_secret(s.password);
+      s.password_blob = item["password_vault"].get<std::string>();
+    } else {
+      item["password_vault"] = "";
+      item["password_encrypted"] = s.password.empty() ? "" : dpapi_protect(s.password);
+      s.password_blob.clear();
+    }
+    payload["servers"].push_back(std::move(item));
   }
   payload["commands"] = json::array();
   for (const auto& c : config.commands) {
@@ -1101,6 +1183,20 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
     item["command_ids"] = b.command_ids;
     payload["bundles"].push_back(std::move(item));
   }
+  payload["presets"] = json::array();
+  for (const auto& t : config.presets) {
+    payload["presets"].push_back({
+        {"id", t.id},
+        {"name", t.name},
+        {"comment", t.comment},
+        {"command", t.command},
+        {"working_dir", t.working_dir},
+        {"category", normalize_preset_category(t.category)},
+        {"timeout_sec", t.timeout_sec},
+        {"login_shell", t.login_shell},
+        {"confirm_before_run", t.confirm_before_run},
+    });
+  }
   payload["backup_jobs"] = json::array();
   for (auto& j : config.backup_jobs) {
     clamp_backup_job(j);
@@ -1117,7 +1213,6 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"db_engine", backup_db_engine_key(j.db_engine)},
         {"db_name", j.db_name},
         {"db_user", j.db_user},
-        {"db_password_vault", j.db_password.empty() ? j.db_password_blob : vault.encrypt_secret(j.db_password)},
         {"db_port", j.db_port},
         {"docker_container", j.docker_container},
         {"dest_kind", backup_dest_key(j.dest_kind)},
@@ -1140,8 +1235,20 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"last_archive_name", j.last_archive_name},
         {"last_archive_bytes", j.last_archive_bytes},
     };
-    j.db_password_blob = item["db_password_vault"].get<std::string>();
+    if (use_vault) {
+      item["db_password_vault"] =
+          j.db_password.empty() ? j.db_password_blob : vault.encrypt_secret(j.db_password);
+      j.db_password_blob = item["db_password_vault"].get<std::string>();
+    } else {
+      item["db_password_vault"] = "";
+      item["db_password_encrypted"] = j.db_password.empty() ? "" : dpapi_protect(j.db_password);
+      j.db_password_blob.clear();
+    }
     payload["backup_jobs"].push_back(std::move(item));
+  }
+  json todos_json = json::array();
+  for (const auto& t : config.settings.todos) {
+    todos_json.push_back({{"id", t.id}, {"text", t.text}, {"done", t.done}});
   }
   json settings = {
       {"confirm_before_run", config.settings.confirm_before_run},
@@ -1171,6 +1278,7 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
       {"shell_follow_command_cwd", config.settings.shell_follow_command_cwd},
       {"advance_command_after_run", config.settings.advance_command_after_run},
       {"allow_short_master_password", config.settings.allow_short_master_password},
+      {"no_master_password", config.settings.no_master_password},
       {"master_password_max_attempts", config.settings.master_password_max_attempts},
       {"master_password_lockout_minutes", config.settings.master_password_lockout_minutes},
       {"theme", config.settings.theme},
@@ -1184,6 +1292,9 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
       {"last_group_by_server", config.settings.last_group_by_server},
       {"workspace_mode", config.settings.workspace_mode},
       {"backup_show_all_servers", config.settings.backup_show_all_servers},
+      {"todos", std::move(todos_json)},
+      {"ok_run_tally", config.settings.ok_run_tally},
+      {"ok_run_100_seen", config.settings.ok_run_100_seen},
       {"hosting_providers", config.settings.hosting_providers},
       {"health_auto", config.settings.health_auto},
       {"health_interval_sec", config.settings.health_interval_sec},
@@ -1219,9 +1330,91 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
     log_error(std::string("save_config_to: ") + path.string() + ": " + exc.what());
     throw;
   }
-  config.vault = *vault.meta();
-  config.has_vault = true;
+  if (use_vault) {
+    config.vault = *vault.meta();
+    config.has_vault = true;
+    config.settings.no_master_password = false;
+  } else {
+    config.vault = VaultMeta{};
+    config.has_vault = false;
+    config.settings.no_master_password = true;
+  }
   config.needs_migration = false;
+}
+
+void clear_config_secrets(Config& config) {
+  for (auto& server : config.servers) {
+    server.password.clear();
+    server.password_blob.clear();
+  }
+  for (auto& job : config.backup_jobs) {
+    job.db_password.clear();
+    job.db_password_blob.clear();
+  }
+  config.vault = VaultMeta{};
+  config.has_vault = false;
+  config.settings.no_master_password = false;
+  config.needs_migration = true;
+}
+
+void wipe_secrets_from_config_file(const std::filesystem::path& path) {
+  const auto target = path.empty() ? config_path() : path;
+  if (!std::filesystem::exists(target)) return;
+  json data;
+  try {
+    data = json::parse(read_text_file(target), nullptr, true, true);
+  } catch (const std::exception& exc) {
+    log_error(std::string("wipe_secrets_from_config_file parse: ") + target.string() + ": " + exc.what());
+    throw;
+  }
+  if (!data.is_object()) {
+    throw std::runtime_error("wipe_secrets_from_config_file: корень конфига не объект");
+  }
+  data.erase("vault");
+  if (data.contains("servers") && data["servers"].is_array()) {
+    for (auto& raw : data["servers"]) {
+      if (!raw.is_object()) continue;
+      raw["password_vault"] = "";
+      raw.erase("password_encrypted");
+      raw.erase("password");
+    }
+  }
+  if (data.contains("backup_jobs") && data["backup_jobs"].is_array()) {
+    for (auto& raw : data["backup_jobs"]) {
+      if (!raw.is_object()) continue;
+      raw["db_password_vault"] = "";
+      raw.erase("db_password_encrypted");
+      raw.erase("db_password");
+    }
+  }
+  if (data.contains("settings") && data["settings"].is_object()) {
+    data["settings"]["no_master_password"] = false;
+  }
+  try {
+    atomic_write_text(target, data.dump(2));
+  } catch (const std::exception& exc) {
+    log_error(std::string("wipe_secrets_from_config_file: ") + target.string() + ": " + exc.what());
+    throw;
+  }
+}
+
+void reset_config_fresh(Config& config) {
+  config = Config{};
+  config.presets = builtin_preset_templates();
+  config.has_vault = false;
+  config.settings.no_master_password = false;
+  config.needs_migration = true;
+}
+
+void delete_config_file() {
+  std::error_code ec;
+  if (std::filesystem::exists(config_path())) {
+    std::filesystem::remove(config_path(), ec);
+    if (ec) {
+      log_error(std::string("delete_config_file: ") + config_path().string() + ": " + ec.message());
+      throw std::runtime_error("Не удалось удалить config.json");
+    }
+  }
 }
 
 }  // namespace fatty

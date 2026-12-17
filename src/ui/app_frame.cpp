@@ -1,5 +1,6 @@
 ﻿#include "ui/app_frame.hpp"
 
+#include "app/quirks.hpp"
 #include "app/single_instance.hpp"
 #include "app/version.hpp"
 #include "app/whats_new.hpp"
@@ -16,6 +17,8 @@
 #include "ui/dialogs.hpp"
 #include "ui/files_window.hpp"
 #include "ui/help_window.hpp"
+#include "ui/about_dialog.hpp"
+#include "ui/todo_dialog.hpp"
 #include "ui/backup_monitor.hpp"
 #include "ui/backup_window.hpp"
 #include "ui/health_monitor.hpp"
@@ -55,6 +58,13 @@
 #include <functional>
 #include <map>
 #include <thread>
+
+#ifdef __WXMSW__
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace fatty {
 namespace {
@@ -188,10 +198,18 @@ AppFrame::AppFrame(Config config, SessionVault vault)
   register_window(GetHWND());
   refresh_servers(config_.settings.last_server_id);
   Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
-    if (busy_ && e.CanVeto() && !closing_for_install_) {
-      if (!ask_confirm(this, L"Выход", L"Команда ещё выполняется. Выйти?", L"Выйти", false)) {
-        e.Veto();
-        return;
+    if (e.CanVeto() && !closing_for_install_) {
+      if (busy_) {
+        if (!ask_confirm(this, L"Выход", L"Команда ещё выполняется. Выйти?", L"Выйти", false)) {
+          e.Veto();
+          return;
+        }
+      } else if (quirk_chance(100)) {
+        if (!ask_confirm(this, L"Выход", wxString::FromUTF8(std::string(exit_quirk_confirm())), L"Выйти",
+                         false)) {
+          e.Veto();
+          return;
+        }
       }
     }
     if (busy_ && session_) session_->cancel();
@@ -232,7 +250,7 @@ AppFrame::AppFrame(Config config, SessionVault vault)
     }
     if (e.GetKeyCode() == WXK_F2) {
       if (auto* c = selected_command()) {
-        CommandDialog dlg(this, *c, config_.servers, config_.groups, wxString::FromUTF8("Команда: " + c->name));
+        CommandDialog dlg(this, *c, config_, wxString::FromUTF8("Команда: " + c->name));
         dlg.setup_layout(&config_.settings, "command", true, [this] { persist(); });
         if (dlg.ShowModal() == wxID_OK && dlg.accepted) {
           *config_.command_by_id(c->id) = dlg.result;
@@ -317,7 +335,8 @@ void AppFrame::build_menu() {
   auto* opt = new wxMenu();
   opt->Append(1010, L"Настройки…\tCtrl+,");
   opt->AppendSeparator();
-  opt->Append(1011, L"Сменить мастер-пароль…");
+  master_pw_menu_item_ =
+      opt->Append(1011, config_.has_vault ? L"Сменить мастер-пароль…" : L"Задать мастер-пароль…");
   menu_bar_->AddMenu(L"Настройки", opt);
   auto* help = new wxMenu();
   help->Append(1020, L"Содержание\tF1");
@@ -325,6 +344,7 @@ void AppFrame::build_menu() {
   help->AppendSeparator();
   help->Append(1022, L"Проверить обновления…");
   help->Append(1023, L"Что нового…");
+  help->Append(1024, L"Задачи…");
   help->AppendSeparator();
   help->Append(wxID_ABOUT, L"О программе");
   menu_bar_->AddMenu(L"Справка", help);
@@ -332,45 +352,27 @@ void AppFrame::build_menu() {
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { show_journal(); }, 1002);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { set_workspace_mode(WorkspaceMode::Health); }, 1005);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { set_workspace_mode(WorkspaceMode::Backup); }, 1006);
-  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
-    const ExportChoice opt = ask_export_options(this);
-    if (!opt.accepted) return;
-    const auto export_name =
-        wxString::FromUTF8("fatty-backup-" + format_unix_filename_stamp() + ".json");
-    wxFileDialog dlg(this, L"Экспорт FaTTY", L"", export_name, L"JSON|*.json", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
-    if (dlg.ShowModal() != wxID_OK) return;
-    try {
-      write_export(std::filesystem::path(dlg.GetPath().utf8_string()), config_, opt.secrets, opt.settings);
-      wxMessageBox(L"Сохранено.", L"Экспорт", wxOK);
-    } catch (const std::exception& exc) {
-      wxMessageBox(wxString::FromUTF8(exc.what()), L"Экспорт", wxOK | wxICON_ERROR);
-    }
-  }, 1003);
-  Bind(wxEVT_MENU, [this](wxCommandEvent&) {
-    wxFileDialog dlg(this, L"Импорт", L"", L"", L"JSON|*.json", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
-    if (dlg.ShowModal() != wxID_OK) return;
-    const wxString filename = wxFileName(dlg.GetPath()).GetFullName();
-    const ImportApply mode = ask_import_mode(this, filename);
-    if (mode == ImportApply::Cancel) return;
-    const char* how = mode == ImportApply::Merge ? "merge" : "replace";
-    try {
-      auto data = read_export(std::filesystem::path(dlg.GetPath().utf8_string()));
-      auto result = import_into_config(config_, data, how, true);
-      persist();
-      refresh_servers();
-      wxMessageBox(wxString::FromUTF8(format_import_summary(result, how)), L"Импорт");
-    } catch (const std::exception& exc) {
-      wxMessageBox(wxString::FromUTF8(exc.what()), L"Импорт", wxOK | wxICON_ERROR);
-    }
-  }, 1004);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { export_config(); }, 1003);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { import_config(); }, 1004);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { Close(); }, wxID_EXIT);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { open_settings(); }, 1010);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
-    ChangeMasterDialog d(this, vault_, config_.settings.allow_short_master_password);
-    d.setup_layout(&config_.settings, "change_master", false, [this] { persist(); });
-    if (d.ShowModal() == wxID_OK && d.ok) {
-      persist();
-      wxMessageBox(L"Мастер-пароль обновлён.", L"Мастер-пароль");
+    if (config_.has_vault) {
+      ChangeMasterDialog d(this, vault_, config_.settings.allow_short_master_password);
+      d.setup_layout(&config_.settings, "change_master", false, [this] { persist(); });
+      if (d.ShowModal() == wxID_OK && d.ok) {
+        persist();
+        wxMessageBox(L"Мастер-пароль обновлён.", L"Мастер-пароль");
+      }
+    } else {
+      CreateMasterDialog d(this, config_, vault_, config_.settings.allow_short_master_password);
+      d.setup_layout(&config_.settings, "create_master", false, [this] { persist(); });
+      if (d.ShowModal() == wxID_OK && d.ok) {
+        persist();
+        if (master_pw_menu_item_) master_pw_menu_item_->SetItemLabel(L"Сменить мастер-пароль…");
+        wxMessageBox(L"Мастер-пароль задан. При следующем запуске понадобится ввести его.",
+                     L"Мастер-пароль");
+      }
     }
   }, 1011);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { show_help(); }, 1020);
@@ -378,10 +380,11 @@ void AppFrame::build_menu() {
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { check_updates_interactive(); }, 1022);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { show_whats_new(); }, 1023);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
-    wxMessageBox(wxString::FromUTF8(std::string(kAppName) + " " + resolve_version() +
-                                    "\n\nЗапуск команд на VPS по SSH.\n\nСправка: F1"),
-                 L"О программе");
-  }, wxID_ABOUT);
+    TodoDialog dlg(this, config_.settings.todos, [this] { persist(); });
+    dlg.setup_layout(&config_.settings, "todos", true, [this] { persist(); });
+    dlg.ShowModal();
+  }, 1024);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { show_about_dialog(this, resolve_version()); }, wxID_ABOUT);
 }
 
 void AppFrame::build_ui() {
@@ -677,9 +680,16 @@ void AppFrame::build_ui() {
   status_bar->SetMinSize(wxSize(-1, FromDIP(26)));
   busy_timer_.SetOwner(this);
   result_fade_timer_.SetOwner(this);
+  title_quirk_timer_.SetOwner(this);
   Bind(wxEVT_TIMER, [this](wxTimerEvent& e) {
     if (&e.GetTimer() == &busy_timer_) update_busy_indicator();
     else if (&e.GetTimer() == &result_fade_timer_) refresh_result_colours();
+    else if (&e.GetTimer() == &title_quirk_timer_) {
+      if (!title_before_quirk_.empty()) {
+        SetTitle(wxString::FromUTF8(title_before_quirk_));
+        title_before_quirk_.clear();
+      }
+    }
   });
   result_fade_timer_.Start(15000);
 
@@ -782,7 +792,7 @@ void AppFrame::build_ui() {
     auto cmd = Command::make_new(s->id);
     cmd.timeout_sec = config_.settings.default_command_timeout;
     cmd.group_id = current_group_id();
-    CommandDialog dlg(this, cmd, config_.servers, config_.groups, L"Новая команда");
+    CommandDialog dlg(this, cmd, config_, L"Новая команда");
     dlg.setup_layout(&config_.settings, "command", true, [this] { persist(); });
     if (dlg.ShowModal() == wxID_OK && dlg.accepted) {
       config_.commands.push_back(dlg.result);
@@ -793,32 +803,24 @@ void AppFrame::build_ui() {
   });
   presets->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     auto* s = selected_server();
-    if (!s) return;
-    PresetDialog dlg(this, *s);
-    dlg.setup_layout(&config_.settings, "preset", false, [this] { persist(); });
-    if (dlg.ShowModal() != wxID_OK || !dlg.accepted) return;
-    int added = 0;
-    auto existing = config_.commands_for(s->id);
-    std::vector<std::string> names;
-    for (auto& c : existing) names.push_back(c.name);
-    for (auto& p : dlg.result) {
-      if (std::find(names.begin(), names.end(), p.name) != names.end()) continue;
-      auto cmd = Command::make_new(s->id);
-      cmd.name = p.name;
-      cmd.comment = p.comment;
-      cmd.command = p.command;
-      cmd.timeout_sec = p.timeout_sec;
-      cmd.login_shell = p.login_shell;
-      cmd.group_id = current_group_id();
-      cmd.working_dir = p.working_dir;
-      cmd.cd_before_run = true;
-      config_.commands.push_back(cmd);
-      names.push_back(p.name);
-      ++added;
+    if (!s) {
+      wxMessageBox(L"Сначала выберите или добавьте VPS.", L"Пресеты");
+      return;
     }
-    persist();
-    refresh_commands();
-    status_->SetLabel(wxString::Format(L"Добавлено команд: %d", added));
+    PresetDialog dlg(this, config_, s->id, current_group_id());
+    dlg.setup_layout(&config_.settings, "preset", false, [this] { persist(); });
+    dlg.ShowModal();
+    if (dlg.dirty()) {
+      persist();
+      refresh_commands();
+      rebuild_group_tabs();
+    }
+    if (dlg.added_count() || dlg.updated_count() || dlg.skipped_count()) {
+      status_->SetLabel(wxString::Format(L"Пресеты: добавлено %d, обновлено %d, пропущено %d", dlg.added_count(),
+                                         dlg.updated_count(), dlg.skipped_count()));
+    } else if (dlg.dirty()) {
+      status_->SetLabel(L"Пресеты: библиотека и параметры VPS сохранены");
+    }
   });
   run_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     auto* s = selected_server();
@@ -1191,8 +1193,9 @@ void AppFrame::maybe_show_whats_new() {
 
 void AppFrame::show_whats_new() {
   auto current = release_version_id(resolve_version());
-  auto shown = current.empty() ? resolve_version() : current;
-  auto notes = std::string(kWhatsNew);
+  auto full = resolve_version();
+  auto shown = current.empty() ? full : current;
+  auto notes = whats_new_notes_for_build(kWhatsNew, full);
   if (trim(notes).empty()) notes = "В этой сборке коротких заметок пока нет.";
   WhatsNewDialog dlg(this, shown, notes);
   dlg.ShowModal();
@@ -1201,6 +1204,44 @@ void AppFrame::show_whats_new() {
     persist();
   }
 }
+
+void AppFrame::flash_quirk_title() {
+  if (title_before_quirk_.empty()) {
+    title_before_quirk_ = GetTitle().utf8_string();
+  }
+  const auto joke = quirk_chance(2) ? title_quirk_a() : title_quirk_b();
+  SetTitle(wxString::FromUTF8(std::string(joke)));
+  title_quirk_timer_.StartOnce(1600);
+}
+
+void AppFrame::note_successful_run(const std::string& status, const std::string& kind) {
+  if (status != "ok") return;
+  if (kind == "health" || kind == "backup") return;
+  ++config_.settings.ok_run_tally;
+  if (kind == "test" && quirk_chance(12)) {
+    CallAfter([this] {
+      if (status_) status_->SetLabel(wxString::FromUTF8(std::string(connection_ok_quirk_status())));
+    });
+  }
+  bool hit_100 = false;
+  if (config_.settings.ok_run_tally >= 100 && !config_.settings.ok_run_100_seen) {
+    config_.settings.ok_run_100_seen = true;
+    hit_100 = true;
+    wxMessageBox(wxString::FromUTF8(std::string(milestone_100_message())), L"FaTTY", wxOK | wxICON_INFORMATION,
+                 this);
+  }
+  if (hit_100 || config_.settings.ok_run_tally % 10 == 0) persist();
+}
+
+#ifdef __WXMSW__
+WXLRESULT AppFrame::MSWWindowProc(WXUINT message, WXWPARAM wParam, WXLPARAM lParam) {
+  if (message == WM_NCLBUTTONDOWN && wParam == HTSYSMENU && (::GetKeyState(VK_SHIFT) & 0x8000)) {
+    flash_quirk_title();
+    return 0;
+  }
+  return wxFrame::MSWWindowProc(message, wParam, lParam);
+}
+#endif
 
 void AppFrame::check_updates_interactive() { check_updates_async(true); }
 
@@ -1322,9 +1363,21 @@ void AppFrame::open_settings() {
                        }
                      },
                      [this] {
-                       ChangeMasterDialog d(this, vault_, config_.settings.allow_short_master_password);
-                       d.setup_layout(&config_.settings, "change_master", false, [this] { persist(); });
-                       if (d.ShowModal() == wxID_OK && d.ok) persist();
+                       if (config_.has_vault) {
+                         ChangeMasterDialog d(this, vault_, config_.settings.allow_short_master_password);
+                         d.setup_layout(&config_.settings, "change_master", false, [this] { persist(); });
+                         if (d.ShowModal() == wxID_OK && d.ok) persist();
+                       } else {
+                         CreateMasterDialog d(this, config_, vault_,
+                                              config_.settings.allow_short_master_password);
+                         d.setup_layout(&config_.settings, "create_master", false, [this] { persist(); });
+                         if (d.ShowModal() == wxID_OK && d.ok) {
+                           persist();
+                           if (master_pw_menu_item_) {
+                             master_pw_menu_item_->SetItemLabel(L"Сменить мастер-пароль…");
+                           }
+                         }
+                       }
                      },
                      [this] { check_updates_interactive(); }, [this] { refresh_servers(); });
   dlg.setup_layout(&config_.settings, "settings", true, [this] { persist(); });
@@ -2459,9 +2512,13 @@ void AppFrame::init_run_controllers() {
   rh.append_output = [this](const std::string& text, const wxColour* colour) { append_output(text, colour); };
   rh.set_busy = [this](bool v) { set_busy(v); };
   rh.update_cwd_label = [this] { update_cwd_label(); };
-  rh.set_status = [this](const std::string& text) { status_->SetLabel(wxString::FromUTF8(text)); };
+  rh.set_status = [this](const std::string& text) {
+    const auto shown = maybe_joke_ready_status(text, config_.settings.ok_run_tally);
+    status_->SetLabel(wxString::FromUTF8(shown));
+  };
   rh.on_command_finished = [this](const std::string& title, const std::string& server_name,
                                   const std::string& status, const std::string& kind) {
+    note_successful_run(status, kind);
     if (kind == "health" || kind == "backup") return;
     const std::string label = title.empty() ? "Команда" : title;
     maybe_notify_run_finished(label, status_label(status) + " · " + server_name, status);
@@ -2832,27 +2889,117 @@ void AppFrame::delete_group(const std::string& group_id) {
 }
 
 void AppFrame::edit_group_folder(const std::string& group_id) {
-  if (group_id.empty()) return;
-  auto* g = config_.group_by_id(group_id);
-  if (!g) return;
+  auto* s = selected_server();
+  if (!s) return;
+  std::string* target = nullptr;
+  wxString title;
+  if (group_id.empty()) {
+    target = &s->general_working_dir;
+    title = L"Каталог группы: Общее";
+  } else {
+    auto* g = config_.group_by_id(group_id);
+    if (!g || g->server_id != s->id) return;
+    target = &g->working_dir;
+    title = L"Каталог группы: " + wxString::FromUTF8(g->name);
+  }
   auto path = wxGetTextFromUser(
       L"Каталог по умолчанию для команд группы.\n"
       L"Пусто — без cd (используется текущий каталог сессии).\n"
       L"У команды со своим каталогом он имеет приоритет.",
-      L"Каталог группы: " + wxString::FromUTF8(g->name), wxString::FromUTF8(g->working_dir), this);
+      title, wxString::FromUTF8(*target), this);
   if (!path) return;
-  g->working_dir = trim(std::string(path.utf8_string()));
+  *target = trim(std::string(path.utf8_string()));
   persist();
   refresh_commands();
+}
+
+void AppFrame::export_config(const std::string& preselect_server_id) {
+  const ExportChoice opt = ask_export_options(this, config_, preselect_server_id);
+  if (!opt.accepted) return;
+  const std::string stamp = format_unix_filename_stamp();
+  wxString export_name = wxString::FromUTF8("fatty-backup-" + stamp + ".json");
+  if (opt.server_ids.size() == 1) {
+    if (auto* s = config_.server_by_id(opt.server_ids.front())) {
+      std::string slug;
+      for (unsigned char ch : s->name) {
+        if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '-' ||
+            ch == '_') {
+          slug.push_back(static_cast<char>(ch));
+        } else if (ch == ' ' || ch == '.') {
+          if (!slug.empty() && slug.back() != '-') slug.push_back('-');
+        }
+      }
+      while (!slug.empty() && slug.back() == '-') slug.pop_back();
+      if (slug.empty()) slug = "vps";
+      export_name = wxString::FromUTF8("fatty-" + slug + "-" + stamp + ".json");
+    }
+  }
+  wxFileDialog dlg(this, L"Экспорт FaTTY", L"", export_name, L"JSON|*.json", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+  if (dlg.ShowModal() != wxID_OK) return;
+  try {
+    write_export(std::filesystem::path(dlg.GetPath().utf8_string()), config_, opt.secrets, opt.settings,
+                 opt.server_ids);
+    wxMessageBox(L"Сохранено.", L"Экспорт", wxOK);
+  } catch (const std::exception& exc) {
+    wxMessageBox(wxString::FromUTF8(exc.what()), L"Экспорт", wxOK | wxICON_ERROR);
+  }
+}
+
+void AppFrame::import_config() {
+  wxFileDialog dlg(this, L"Импорт", L"", L"", L"JSON|*.json", wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+  if (dlg.ShowModal() != wxID_OK) return;
+  const wxString filename = wxFileName(dlg.GetPath()).GetFullName();
+  try {
+    auto data = read_export(std::filesystem::path(dlg.GetPath().utf8_string()));
+    const auto preview = list_export_servers(data);
+    const bool has_settings = data.contains("settings") && data["settings"].is_object();
+    const ImportChoice opt = ask_import_options(this, filename, preview, has_settings);
+    if (!opt.accepted || opt.mode == ImportApply::Cancel) return;
+    auto filtered = filter_export_servers(std::move(data), opt.servers);
+    if (!opt.settings) filtered.erase("settings");
+    const char* how = opt.mode == ImportApply::Merge ? "merge" : "replace";
+    auto result = import_into_config(config_, filtered, how, opt.settings);
+    persist();
+    refresh_servers();
+    wxMessageBox(wxString::FromUTF8(format_import_summary(result, how)), L"Импорт");
+  } catch (const std::exception& exc) {
+    wxMessageBox(wxString::FromUTF8(exc.what()), L"Импорт", wxOK | wxICON_ERROR);
+  }
+}
+
+void AppFrame::reveal_selected_server_password() {
+  auto* s = selected_server();
+  if (!s) return;
+  if (s->password.empty()) {
+    wxMessageBox(L"У этого VPS пароль не сохранён.", L"Пароль VPS", wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  if (config_.has_vault) {
+    if (!confirm_master_password(this, vault_, config_,
+                                 L"Введите мастер-пароль, чтобы показать пароль VPS.")) {
+      return;
+    }
+  } else {
+    if (!confirm_windows_password(
+            this, L"Подтвердите учётную запись Windows, чтобы показать пароль VPS.")) {
+      return;
+    }
+  }
+  show_revealed_password(this, wxString::FromUTF8("Пароль: " + s->name), s->password);
 }
 
 void AppFrame::show_servers_context_menu(long row) {
   if (row < 0 || row >= servers_->GetItemCount()) return;
   servers_->SetItemState(row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
                           wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+  auto* selected = selected_server();
   wxMenu menu;
   menu.Append(2001, L"Изменить");
   menu.Append(2002, L"Дублировать");
+  menu.Append(2029, L"Экспорт…");
+  if (selected && !selected->password.empty()) {
+    menu.Append(2028, L"Показать пароль…");
+  }
   menu.AppendSeparator();
   menu.Append(2003, L"Файлы");
   menu.Append(2004, L"Открыть консоль");
@@ -2875,6 +3022,11 @@ void AppFrame::show_servers_context_menu(long row) {
   }
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { move_selected_server(-1); }, 2026);
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { move_selected_server(1); }, 2027);
+  menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { reveal_selected_server_password(); }, 2028);
+  menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+    auto* s = selected_server();
+    if (s) export_config(s->id);
+  }, 2029);
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     auto* s = selected_server();
     if (!s) return;
@@ -3059,7 +3211,7 @@ void AppFrame::show_commands_context_menu(long row) {
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     auto* c = selected_command();
     if (!c) return;
-    CommandDialog dlg(this, *c, config_.servers, config_.groups, wxString::FromUTF8("Команда: " + c->name));
+    CommandDialog dlg(this, *c, config_, wxString::FromUTF8("Команда: " + c->name));
     dlg.setup_layout(&config_.settings, "command", true, [this] { persist(); });
     if (dlg.ShowModal() == wxID_OK && dlg.accepted) {
       *c = dlg.result;
@@ -3262,16 +3414,16 @@ void AppFrame::show_group_tab_context_menu(int tab_index) {
   const std::string gid = group_tab_ids_[static_cast<std::size_t>(tab_index)];
   wxMenu menu;
   menu.Append(2030, L"Добавить группу");
+  menu.AppendSeparator();
+  menu.Append(2032, L"Каталог группы…");
   if (!gid.empty()) {
-    menu.AppendSeparator();
     menu.Append(2031, L"Переименовать");
-    menu.Append(2032, L"Каталог группы…");
     menu.Append(2033, L"Удалить группу");
   }
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { add_group(); }, 2030);
+  menu.Bind(wxEVT_MENU, [this, gid](wxCommandEvent&) { edit_group_folder(gid); }, 2032);
   if (!gid.empty()) {
     menu.Bind(wxEVT_MENU, [this, gid](wxCommandEvent&) { rename_group(gid); }, 2031);
-    menu.Bind(wxEVT_MENU, [this, gid](wxCommandEvent&) { edit_group_folder(gid); }, 2032);
     menu.Bind(wxEVT_MENU, [this, gid](wxCommandEvent&) { delete_group(gid); }, 2033);
   }
   show_themed_menu(this, &menu);
@@ -3284,16 +3436,16 @@ void AppFrame::show_sections_tab_context_menu(int tab_index, wxWindow* groups_pa
   if (tab_index == 0) {
     menu.Append(2040, L"Добавить группу");
     const std::string gid = current_group_id();
+    menu.AppendSeparator();
+    menu.Append(2042, L"Каталог группы…");
     if (!gid.empty()) {
-      menu.AppendSeparator();
       menu.Append(2041, L"Переименовать группу");
-      menu.Append(2042, L"Каталог группы…");
       menu.Append(2043, L"Удалить группу");
     }
     menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { add_group(); }, 2040);
+    menu.Bind(wxEVT_MENU, [this, gid](wxCommandEvent&) { edit_group_folder(gid); }, 2042);
     if (!gid.empty()) {
       menu.Bind(wxEVT_MENU, [this, gid](wxCommandEvent&) { rename_group(gid); }, 2041);
-      menu.Bind(wxEVT_MENU, [this, gid](wxCommandEvent&) { edit_group_folder(gid); }, 2042);
       menu.Bind(wxEVT_MENU, [this, gid](wxCommandEvent&) { delete_group(gid); }, 2043);
     }
   } else if (tab_index == 1) {
