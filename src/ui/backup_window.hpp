@@ -45,10 +45,11 @@ class BackupWindow : public wxPanel {
   void install_cron_selected();
   void uninstall_cron_selected();
   void open_journal();
-  enum class CronAction { Install, Uninstall, Delete };
+  enum class CronAction { Install, Uninstall, Delete, ReadResult };
   void change_cron(const std::string& id, CronAction action);
   void erase_job(const std::string& id);
   void update_action_buttons();
+  void apply_cron_result(const std::string& id, const CronRunRecord& run);
   BackupJob* selected_job();
   std::string default_source_server_id() const;
 
@@ -70,6 +71,7 @@ class BackupWindow : public wxPanel {
   wxStaticText* cron_status_{};
   wxStaticText* cron_result_hint_{};
   RoundButton* cron_retry_btn_{};
+  RoundButton* cron_read_btn_{};
   std::optional<std::pair<std::string, CronAction>> cron_retry_;
   bool maintenance_busy_ = false;
   RoundButton* cron_btn_{};

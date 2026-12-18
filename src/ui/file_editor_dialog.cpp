@@ -6,6 +6,7 @@
 #include "ui/widgets.hpp"
 
 #include <wx/msgdlg.h>
+#include <algorithm>
 #include <wx/panel.h>
 #include <wx/sizer.h>
 #include <wx/stattext.h>
@@ -102,21 +103,68 @@ void FileEditorDialog::on_save() {
   save_button_->Disable();
   close_button_->Disable();
   update_meta();
-  save_(*this, std::move(result_bytes), false);
+  save_(*this, std::move(result_bytes), std::nullopt);
 }
 
-void FileEditorDialog::save_finished(const std::string& error, bool conflict) {
+void FileEditorDialog::save_finished(const std::string& error, std::optional<RemoteTextComparison> conflict) {
   if (error.empty()) {
     dirty_ = false;
     EndModal(wxID_OK);
     return;
   }
-  if (conflict &&
-      ask_confirm(this, L"Файл изменился", wxString::FromUTF8(error) + L"\n\nПерезаписать своей версией?",
-                  L"Перезаписать", false)) {
-    const auto text = normalize_editor_newlines(std::string(text_->GetValue().utf8_string()));
-    save_(*this, encode_remote_text(text, view_.eol), true);
-    return;
+  if (conflict) {
+    wxDialog compare(this, wxID_ANY, L"Файл изменился на VPS", wxDefaultPosition,
+                     FromDIP(wxSize(800, 490)), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+    auto* body = new wxPanel(&compare);
+    auto* versions = new wxBoxSizer(wxHORIZONTAL);
+    const auto local_text = normalize_editor_newlines(std::string(text_->GetValue().utf8_string()));
+    const auto add_version = [&](const wxString& title, const std::string& content) {
+      auto* column = new wxBoxSizer(wxVERTICAL);
+      column->Add(new wxStaticText(body, wxID_ANY, title), 0, wxBOTTOM, FromDIP(6));
+      auto* text = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(content), wxDefaultPosition, wxDefaultSize,
+                                  wxTE_MULTILINE | wxTE_READONLY | wxHSCROLL);
+      style_text(text, true);
+      column->Add(text, 1, wxEXPAND);
+      versions->Add(column, 1, wxEXPAND | wxALL, FromDIP(6));
+      return text;
+    };
+    auto* remote_text = add_version(L"На VPS", conflict->server_text);
+    auto* my_text = add_version(L"Мои правки", local_text);
+    std::size_t common = 0;
+    const auto limit = std::min(conflict->server_text.size(), local_text.size());
+    while (common < limit && conflict->server_text[common] == local_text[common]) ++common;
+    const auto line = std::count(local_text.begin(), local_text.begin() + static_cast<std::ptrdiff_t>(common), '\n');
+    if (common < limit || conflict->server_text.size() != local_text.size()) {
+      for (auto* control : {remote_text, my_text}) {
+        if (const auto position = control->XYToPosition(0, static_cast<long>(line)); position >= 0) {
+          control->ShowPosition(position);
+        }
+      }
+    }
+    auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+    buttons->AddStretchSpacer();
+    auto* replace = make_button(body, L"Записать мою версию", BtnIcon::Save);
+    auto* cancel = make_button(body, L"Вернуться к правкам", BtnIcon::Cancel, wxID_CANCEL);
+    cancel->SetDefault();
+    buttons->Add(replace, 0, wxRIGHT, FromDIP(8));
+    buttons->Add(cancel);
+    auto* content = new wxBoxSizer(wxVERTICAL);
+    content->Add(versions, 1, wxEXPAND | wxALL, FromDIP(6));
+    content->Add(buttons, 0, wxEXPAND | wxALL, FromDIP(12));
+    body->SetSizer(content);
+    auto* outer = new wxBoxSizer(wxVERTICAL);
+    outer->Add(body, 1, wxEXPAND);
+    compare.SetSizer(outer);
+    compare.SetMinSize(FromDIP(wxSize(620, 340)));
+    compare.CentreOnParent();
+    apply_theme(&compare);
+    bind_escape_close(&compare);
+    replace->Bind(wxEVT_BUTTON, [&compare](wxCommandEvent&) { compare.EndModal(wxID_OK); });
+    cancel->SetFocus();
+    if (compare.ShowModal() == wxID_OK) {
+      save_(*this, encode_remote_text(local_text, view_.eol), std::move(conflict));
+      return;
+    }
   }
   saving_ = false;
   text_->SetEditable(true);

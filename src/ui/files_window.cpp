@@ -350,8 +350,10 @@ void FilesWindow::open_selected_for_edit() {
       }
       const auto expected = bytes.mtime > 0 ? bytes.mtime : mtime;
       FileEditorDialog dlg(this, L"Редактор — " + wxString::FromUTF8(name), decoded.view,
-                           [this, name, expected](FileEditorDialog& editor, std::string payload, bool force) {
-        save_edited_file(editor, name, std::move(payload), expected, force);
+                           [this, name, expected, size = bytes.size](FileEditorDialog& editor, std::string payload,
+                                                                     std::optional<RemoteTextComparison> version) {
+        save_edited_file(editor, name, std::move(payload), version ? version->mtime : expected,
+                         version ? version->size : size);
       });
       dlg.ShowModal();
     });
@@ -359,7 +361,7 @@ void FilesWindow::open_selected_for_edit() {
 }
 
 void FilesWindow::save_edited_file(FileEditorDialog& editor, const std::string& name, std::string payload,
-                                  long long expected_mtime, bool force) {
+                                  long long expected_mtime, long long expected_size) {
   const bool reconnect = !connected_;
   std::shared_ptr<SFTPSession> previous;
   if (reconnect) {
@@ -371,27 +373,33 @@ void FilesWindow::save_edited_file(FileEditorDialog& editor, const std::string& 
   auto alive = alive_;
   auto session = session_;
   auto dialog = std::make_shared<wxWeakRef<FileEditorDialog>>(&editor);
-  const long long expect = force ? -1 : expected_mtime;
-  std::thread([this, alive, session, dialog, name, payload = std::move(payload), expect, reconnect,
+  std::thread([this, alive, session, dialog, name, payload = std::move(payload), expected_mtime, expected_size, reconnect,
                previous = std::move(previous), server = server_, start = start_path_]() mutable {
     previous.reset();
     bool established = !reconnect;
     std::string error;
-    bool conflict = false;
+    std::optional<RemoteTextComparison> conflict;
     try {
       if (reconnect) {
         session->connect(server, start);
         if (session->remote_cwd != start) throw SFTPError("Не удалось вернуться в исходный каталог файла");
         established = true;
       }
-      session->write_file(name, payload, expect, [this, alive](long long sent, long long total) {
+      session->write_file(name, payload, expected_mtime, [this, alive](long long sent, long long total) {
         wxTheApp->CallAfter([this, alive, sent, total] {
           if (alive->load()) update_progress(sent, total);
         });
-      });
+      }, expected_size);
     } catch (const RemoteFileChanged& exc) {
-      conflict = true;
       error = exc.what();
+      try {
+        const auto remote = session->read_file(name);
+        const auto decoded = decode_remote_text(remote.data);
+        if (!decoded.ok || remote.mtime <= 0) throw SFTPError("Не удалось получить читаемую версию с VPS.");
+        conflict = RemoteTextComparison{decoded.view.display_utf8, remote.mtime, remote.size};
+      } catch (const std::exception& compare_error) {
+        error += "\nСравнение недоступно: " + std::string(compare_error.what());
+      }
     } catch (const std::exception& exc) {
       error = exc.what();
     }

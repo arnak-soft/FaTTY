@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace fatty {
 
@@ -22,6 +23,7 @@ struct BackupResult {
 };
 
 const std::filesystem::path& backups_dir();
+std::vector<std::filesystem::path> list_config_backups(const std::filesystem::path& directory);
 
 // Копия source в dest_dir/config-YYYYMMDD-HHMMSS.json, если backup_enabled
 // и с last_backup прошло interval_sec. Старые копии сверх keep удаляются.

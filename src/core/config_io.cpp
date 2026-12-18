@@ -57,6 +57,7 @@ json portable_settings(const AppSettings& settings) {
       {"journal_max_entries", settings.journal_max_entries},
       {"clear_output_before_run", settings.clear_output_before_run},
       {"quick_history_per_group", settings.quick_history_per_group},
+      {"sort_servers_by_usage", settings.sort_servers_by_usage},
       {"advance_command_after_run", settings.advance_command_after_run},
       {"allow_short_master_password", settings.allow_short_master_password},
       {"no_master_password", settings.no_master_password},
@@ -111,6 +112,7 @@ void apply_portable_settings(AppSettings& settings, const json& raw) {
   }
   settings.clear_output_before_run = raw.value("clear_output_before_run", settings.clear_output_before_run);
   settings.quick_history_per_group = raw.value("quick_history_per_group", settings.quick_history_per_group);
+  settings.sort_servers_by_usage = raw.value("sort_servers_by_usage", settings.sort_servers_by_usage);
   settings.advance_command_after_run = raw.value("advance_command_after_run", settings.advance_command_after_run);
   settings.allow_short_master_password =
       raw.value("allow_short_master_password", settings.allow_short_master_password);

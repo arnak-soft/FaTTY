@@ -279,10 +279,10 @@ class RemoteUpload {
   }
 
   void publish(const std::string& destination, bool replace, long long expected_mtime,
-               const std::atomic<bool>& cancel) {
+               const std::atomic<bool>& cancel, long long expected_size = -1) {
     LIBSSH2_SFTP_ATTRIBUTES attrs{};
     bool exists = remote_file_info(sftp_, destination, attrs);
-    check_target(destination, exists, attrs, replace, expected_mtime);
+    check_target(destination, exists, attrs, replace, expected_mtime, expected_size);
     if (exists && (attrs.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS)) {
       LIBSSH2_SFTP_ATTRIBUTES mode{};
       mode.flags = LIBSSH2_SFTP_ATTR_PERMISSIONS;
@@ -297,7 +297,7 @@ class RemoteUpload {
 
     attrs = {};
     exists = remote_file_info(sftp_, destination, attrs);
-    check_target(destination, exists, attrs, replace, expected_mtime);
+    check_target(destination, exists, attrs, replace, expected_mtime, expected_size);
     if (cancel) throw TransferCancelled();
     int rc = exists
         ? libssh2_sftp_posix_rename(sftp_, path_.c_str(), destination.c_str())
@@ -322,10 +322,12 @@ class RemoteUpload {
 
  private:
   static void check_target(const std::string& path, bool exists, const LIBSSH2_SFTP_ATTRIBUTES& attrs,
-                           bool replace, long long expected_mtime) {
+                           bool replace, long long expected_mtime, long long expected_size) {
     if (expected_mtime >= 0 &&
         (!exists || !(attrs.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ||
-         static_cast<long long>(attrs.mtime) != expected_mtime)) {
+         static_cast<long long>(attrs.mtime) != expected_mtime ||
+         (expected_size >= 0 && (!(attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) ||
+                                  static_cast<long long>(attrs.filesize) != expected_size)))) {
       throw RemoteFileChanged("Файл на сервере изменился или был удалён: " + path);
     }
     if (!exists) return;
@@ -522,7 +524,7 @@ SFTPSession::FileBytes SFTPSession::read_file(const std::string& remote_name, lo
 }
 
 void SFTPSession::write_file(const std::string& remote_name, std::string_view data, long long expected_mtime,
-                             ProgressCb on_progress) {
+                             ProgressCb on_progress, long long expected_size) {
   std::lock_guard lock(mutex_);
   auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
   if (!sftp) throw SFTPError("SFTP-сессия закрыта");
@@ -535,7 +537,7 @@ void SFTPSession::write_file(const std::string& remote_name, std::string_view da
     progress.advance(static_cast<long long>(chunk.size()));
     data.remove_prefix(chunk.size());
   }
-  temporary.publish(path, true, expected_mtime, cancel_);
+  temporary.publish(path, true, expected_mtime, cancel_, expected_size);
 }
 
 }  // namespace fatty

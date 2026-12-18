@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -77,6 +78,16 @@ bool path_contains_or_equals(std::string_view outer, std::string_view inner);
 std::string build_files_tar_command(const BackupJob& job, const std::string& archive_path);
 std::string build_db_dump_command(const BackupJob& job, const std::string& archive_path);
 std::string build_cron_script(const BackupJob& job, const Server& source);
+struct CronRunRecord {
+  std::int64_t started = 0;
+  std::int64_t finished = 0;
+  int exit_code = 0;
+  std::int64_t bytes = 0;
+  std::string archive_path;
+};
+
+std::optional<CronRunRecord> parse_cron_result(std::string_view text, std::string_view job_id);
+std::string cron_result_remote_name(const BackupJob& job);
 std::string cron_script_remote_path(const BackupJob& job);
 std::string cron_entry_line(const BackupJob& job, int hour = 3, int minute = 15);
 

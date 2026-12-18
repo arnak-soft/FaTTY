@@ -54,6 +54,7 @@ struct CommandRunStats {
 struct JournalStatsSnapshot {
   std::map<std::string, CommandRunStats> commands;
   std::map<std::string, CommandRunStats> bundles;
+  std::map<std::string, int> server_usage;
 };
 
 std::string now_iso();

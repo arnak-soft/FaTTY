@@ -36,6 +36,8 @@ class BackupJournalWindow : public wxFrame {
   wxTextCtrl* detail_{};
   wxTextCtrl* filter_{};
   RoundButton* archive_action_{};
+  RoundButton* verify_archive_{};
+  void verify_local_archive();
   int listener_id_ = 0;
 };
 

@@ -881,6 +881,7 @@ Config load_config_from(const std::filesystem::path& path) {
     j.schedule_mode = backup_schedule_from_key(raw.value("schedule_mode", std::string("client")));
     j.interval_sec = json_int(raw, "interval_sec", 86400, kBackupIntervalMinSec, kBackupIntervalMaxSec);
     j.cron_installed = raw.value("cron_installed", false);
+    j.last_cron_result_unix = std::max(0.0, raw.value("last_cron_result_unix", 0.0));
     try {
       j.max_total_bytes = std::max<std::int64_t>(kBackupMaxTotalMinBytes, raw.value("max_total_bytes", j.max_total_bytes));
     } catch (...) {
@@ -977,6 +978,7 @@ Config load_config_from(const std::filesystem::path& path) {
   st.journal_max_entries = json_int(settings_raw, "journal_max_entries", 5000, 100, 50000);
   st.clear_output_before_run = settings_raw.value("clear_output_before_run", false);
   st.quick_history_per_group = settings_raw.value("quick_history_per_group", false);
+  st.sort_servers_by_usage = settings_raw.value("sort_servers_by_usage", false);
   {
     json qh = settings_raw.value("quick_history", json::object());
     if (qh.is_object()) {
@@ -1246,6 +1248,7 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"schedule_mode", backup_schedule_key(j.schedule_mode)},
         {"interval_sec", j.interval_sec},
         {"cron_installed", j.cron_installed},
+        {"last_cron_result_unix", j.last_cron_result_unix},
         {"max_total_bytes", j.max_total_bytes},
         {"overflow_at_pct", j.overflow_at_pct},
         {"overflow_actions", actions},
@@ -1299,6 +1302,7 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
       {"journal_max_entries", config.settings.journal_max_entries},
       {"clear_output_before_run", config.settings.clear_output_before_run},
       {"quick_history_per_group", config.settings.quick_history_per_group},
+      {"sort_servers_by_usage", config.settings.sort_servers_by_usage},
       {"quick_history", config.settings.quick_history},
       {"automation_to_shell_when_connected", config.settings.automation_to_shell_when_connected},
       {"shell_follow_command_cwd", config.settings.shell_follow_command_cwd},

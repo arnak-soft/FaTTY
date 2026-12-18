@@ -203,6 +203,9 @@ std::string status_from_exit(int code) {
 JournalStatsSnapshot split_run_stats(const std::vector<JournalEntry>& entries) {
   JournalStatsSnapshot out;
   for (const auto& item : entries) {
+    if (!item.server_id.empty() && (item.kind == "command" || item.kind == "quick")) {
+      ++out.server_usage[item.server_id];
+    }
     auto cid = trim(item.command_id);
     if (cid.empty()) continue;
     auto& bucket = item.kind == "bundle" ? out.bundles : out.commands;

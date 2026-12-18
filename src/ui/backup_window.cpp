@@ -553,6 +553,12 @@ BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* moni
   log_header->Add(new wxStaticText(this, wxID_ANY, L"Текущий запуск"), 0, wxALIGN_CENTER_VERTICAL);
   cron_result_hint_ = new wxStaticText(this, wxID_ANY, L"Результат серверного cron ещё не получен.");
   cron_result_hint_->Hide();
+  cron_read_btn_ = make_button(this, L"Проверить последний запуск cron", BtnIcon::Refresh);
+  log_header->Add(cron_read_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  cron_read_btn_->Hide();
+  cron_read_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    if (const auto* job = selected_job()) change_cron(job->id, CronAction::ReadResult);
+  });
   root->Add(cron_result_hint_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
   log_header->AddStretchSpacer();
   cron_status_ = new wxStaticText(this, wxID_ANY, L"");
@@ -796,13 +802,66 @@ void BackupWindow::uninstall_cron_selected() {
 void BackupWindow::update_action_buttons() {
   const auto* job = selected_job();
   const bool ready = job && !maintenance_busy_;
-  cron_result_hint_->Show(job && job->cron_installed);
+  const bool installed = job && job->cron_installed;
+  cron_result_hint_->Show(installed);
+  cron_read_btn_->Show(installed);
+  cron_read_btn_->Enable(ready && installed);
+  if (installed) {
+    const auto checked = format_unix_local(job->last_cron_result_unix);
+    cron_result_hint_->SetLabel(checked.empty() ? L"Результат серверного cron ещё не получен." :
+                              L"Последний полученный запуск cron: " + wxString::FromUTF8(checked));
+  }
   Layout();
   edit_btn_->Enable(ready);
   delete_btn_->Enable(ready);
   run_btn_->Enable(ready);
   cron_btn_->Enable(ready && job->dest_kind != BackupDestKind::LocalPc);
   uncron_btn_->Enable(ready && (job->cron_installed || job->schedule_mode == BackupScheduleMode::Cron));
+}
+
+void BackupWindow::apply_cron_result(const std::string& id, const CronRunRecord& run) {
+  auto* job = config_->backup_job_by_id(id);
+  if (!job || !journal_) return;
+  BackupJournalEntry entry;
+  entry.id = "cron:" + id + ":" + std::to_string(run.started) + ":" + std::to_string(run.finished);
+  entry.started_at = format_unix_local(static_cast<double>(run.started));
+  entry.finished_at = format_unix_local(static_cast<double>(run.finished));
+  entry.duration_sec = static_cast<double>(run.finished - run.started);
+  entry.job_id = id;
+  entry.job_name = job->name;
+  entry.server_id = job->source_server_id;
+  if (const auto* server = config_->server_by_id(job->source_server_id)) {
+    entry.server_name = server->name.empty() ? server->host : server->name;
+  }
+  entry.kind_label = backup_kind_label(job->kind);
+  entry.dest_label = entry.server_name;
+  entry.status = run.exit_code == 0 ? "ok" : "error";
+  if (run.exit_code != 0) entry.error = "Скрипт cron завершился с кодом " + std::to_string(run.exit_code);
+  entry.archive_path = run.archive_path;
+  if (!entry.archive_path.empty()) entry.archive_name = entry.archive_path.substr(entry.archive_path.find_last_of('/') + 1);
+  entry.archive_bytes = run.bytes;
+  entry.log = "Результат получен со скрипта cron на исходном VPS.";
+  const auto saved = journal_->load(journal_->max_entries);
+  if (std::none_of(saved.begin(), saved.end(), [&entry](const BackupJournalEntry& row) { return row.id == entry.id; })) {
+    journal_->append(entry);
+    cron_status_->SetLabel(L"Результат добавлен в журнал");
+  } else {
+    cron_status_->SetLabel(L"Этот запуск уже в журнале");
+  }
+  const auto when = static_cast<double>(run.finished);
+  job->last_cron_result_unix = std::max(job->last_cron_result_unix, when);
+  if (when >= job->last_run_unix) {
+    job->last_run_unix = when;
+    job->last_status = entry.status;
+    job->last_error = entry.error;
+  }
+  if (run.exit_code == 0 && when >= job->last_success_unix) {
+    job->last_success_unix = when;
+    job->last_archive_name = entry.archive_name;
+    job->last_archive_bytes = entry.archive_bytes;
+  }
+  if (persist_) persist_();
+  rebuild_list();
 }
 
 void BackupWindow::change_cron(const std::string& id, CronAction action) {
@@ -816,7 +875,8 @@ void BackupWindow::change_cron(const std::string& id, CronAction action) {
   maintenance_busy_ = true;
   cron_retry_.reset();
   cron_retry_btn_->Hide();
-  const auto action_text = wxString(action == CronAction::Install ? L"Установка cron…" : L"Снятие cron…");
+  const auto action_text = wxString(action == CronAction::Install ? L"Установка cron…" :
+                                    action == CronAction::ReadResult ? L"Получение результата cron…" : L"Снятие cron…");
   cron_status_->SetLabel(action_text);
   append_log(std::string(action_text.utf8_string()) + " " + job->name);
   Layout();
@@ -828,6 +888,7 @@ void BackupWindow::change_cron(const std::string& id, CronAction action) {
     snapshot.servers = config_->servers;
     std::thread([this, id, action, alive, snapshot = std::move(snapshot), copy = *job]() mutable {
       BackupRunResult result;
+      std::optional<CronRunRecord> record;
       std::string log;
       const auto capture = [&log](const std::string& line) {
         log += line;
@@ -835,14 +896,19 @@ void BackupWindow::change_cron(const std::string& id, CronAction action) {
       };
       try {
         BackupEngine engine;
-        result = action == CronAction::Install ? engine.install_cron(copy, snapshot, capture)
-                                              : engine.uninstall_cron(copy, snapshot, capture);
+        if (action == CronAction::ReadResult) {
+          record = engine.read_cron_result(copy, snapshot);
+          result.ok = true;
+        } else {
+          result = action == CronAction::Install ? engine.install_cron(copy, snapshot, capture)
+                                                : engine.uninstall_cron(copy, snapshot, capture);
+        }
       } catch (const std::exception& exc) {
         result.error = exc.what();
       }
       if (!alive->load()) return;
       wxTheApp->CallAfter([this, alive, id, action, copy = std::move(copy), result = std::move(result),
-                          log = std::move(log)] {
+                          log = std::move(log), record = std::move(record)] {
         if (!alive->load()) return;
         maintenance_busy_ = false;
         monitor_->end_maintenance();
@@ -853,6 +919,16 @@ void BackupWindow::change_cron(const std::string& id, CronAction action) {
           cron_retry_btn_->Show();
           append_log(result.error);
           Layout();
+          update_action_buttons();
+          return;
+        }
+        if (action == CronAction::ReadResult) {
+          if (record) {
+            apply_cron_result(id, *record);
+          } else {
+            cron_status_->SetLabel(L"Результат ещё не появился");
+            append_log("Скрипты предыдущей версии не записывают результат. Обновите установленный cron и дождитесь запуска.");
+          }
           update_action_buttons();
           return;
         }

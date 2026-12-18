@@ -58,6 +58,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <limits>
 #include <thread>
 
 #ifdef __WXMSW__
@@ -65,10 +66,85 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <richedit.h>
 #endif
 
 namespace fatty {
 namespace {
+
+class RunOutput : public wxTextCtrl {
+ public:
+  explicit RunOutput(wxWindow* parent)
+      : wxTextCtrl(parent, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
+                   wxTE_MULTILINE | wxTE_READONLY | wxTE_RICH2 | wxTE_WORDWRAP | wxBORDER_NONE) {}
+
+  std::function<void(bool)> on_follow_changed;
+
+  void append_chunk(const wxString& text) {
+#ifdef __WXMSW__
+    if (!at_end()) {
+      POINT scroll{};
+      const auto window = static_cast<HWND>(GetHWND());
+      if (SendMessageW(window, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll))) {
+        long start = 0, finish = 0;
+        GetSelection(&start, &finish);
+        Freeze();
+        AppendText(text);
+        SetSelection(start, finish);
+        SendMessageW(window, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+        Thaw();
+        notify();
+        return;
+      }
+    }
+#endif
+    AppendText(text);
+    ShowPosition(GetLastPosition());
+    notify();
+  }
+
+  void follow_output() {
+    ShowPosition(GetLastPosition());
+    notify();
+  }
+
+#ifdef __WXMSW__
+ protected:
+  WXLRESULT MSWWindowProc(WXUINT message, WXWPARAM wparam, WXLPARAM lparam) override {
+    const auto result = wxTextCtrl::MSWWindowProc(message, wparam, lparam);
+    if ((message == WM_MOUSEWHEEL || message == WM_VSCROLL || message == WM_KEYDOWN ||
+         message == WM_LBUTTONUP || message == WM_SETTEXT || message == WM_SIZE) &&
+        on_follow_changed && !notice_pending_) {
+      notice_pending_ = true;
+      CallAfter([this] {
+        notice_pending_ = false;
+        notify();
+      });
+    }
+    return result;
+  }
+#endif
+
+ private:
+  bool at_end() const {
+#ifdef __WXMSW__
+    SCROLLINFO info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SIF_PAGE | SIF_POS | SIF_RANGE;
+    if (::GetScrollInfo(static_cast<HWND>(GetHWND()), SB_VERT, &info)) {
+      const auto last = info.nMax - (info.nPage > 0 ? static_cast<int>(info.nPage) - 1 : 0);
+      return info.nPos >= last - 1;
+    }
+#endif
+    return true;
+  }
+
+  void notify() {
+    if (on_follow_changed) on_follow_changed(at_end());
+  }
+
+  bool notice_pending_ = false;
+};
 
 wxString server_address(const Server& server) {
   return wxString::FromUTF8(server.username + "@" + server.host + ":" + std::to_string(server.port));
@@ -87,6 +163,34 @@ bool confirm_saved_run(wxWindow* parent, const Command& cmd, const Server& serve
   if (!cmd.comment.empty()) message += L"\n\n" + wxString::FromUTF8(cmd.comment);
   return ask_confirm(parent, L"Запуск", message, L"Запустить", !production, BtnIcon::Play,
                      production ? wxString::FromUTF8(journal_command ? *journal_command : cmd.command) : wxString{});
+}
+
+wxString profile_inventory(const Config& config, const Config* existing = nullptr) {
+  wxString description;
+  for (const auto& server : config.servers) {
+    wxString content;
+    for (const auto& group : config.groups) {
+      if (group.server_id != server.id || (existing && existing->group_by_id(group.id))) continue;
+      content += L"  Группа: " + wxString::FromUTF8(group.name) + L"\n";
+    }
+    for (const auto& command : config.commands) {
+      if (command.server_id != server.id || (existing && existing->command_by_id(command.id))) continue;
+      const auto* group = config.group_by_id(command.group_id);
+      content += L"  Команда: " + wxString::FromUTF8(command.name) + L" · " +
+                 (group ? wxString::FromUTF8(group->name) : wxString(L"Общее")) + L"\n";
+    }
+    for (const auto& bundle : config.bundles) {
+      if (bundle.server_id != server.id || (existing && existing->bundle_by_id(bundle.id))) continue;
+      content += L"  Связка: " + wxString::FromUTF8(bundle.name) + L"\n";
+    }
+    const bool known = existing && existing->server_by_id(server.id);
+    if (!known || !content.empty()) {
+      description += server_target(server);
+      if (known) description += L" · существующий VPS";
+      description += L"\n" + content + L"\n";
+    }
+  }
+  return description.empty() ? wxString(L"Нет изменений в VPS, группах, командах и связках.") : description;
 }
 
 std::vector<std::string> moved_ids(std::vector<std::string> ids, int from, int to_before) {
@@ -160,6 +264,7 @@ AppFrame::AppFrame(Config config, SessionVault vault)
     auto snap = journal_->stats_snapshot();
     command_stats_ = std::move(snap.commands);
     bundle_stats_ = std::move(snap.bundles);
+    server_usage_ = std::move(snap.server_usage);
   }
   // Слушателя может дёрнуть фоновый поток команды, поэтому на главный поток
   // возвращаемся через wxTheApp и проверяем живой-токен.
@@ -170,7 +275,10 @@ AppFrame::AppFrame(Config config, SessionVault vault)
       auto snap = journal->stats_snapshot();
       command_stats_ = std::move(snap.commands);
       bundle_stats_ = std::move(snap.bundles);
-      refresh_commands();
+      const bool reorder = config_.settings.sort_servers_by_usage && server_usage_ != snap.server_usage;
+      server_usage_ = std::move(snap.server_usage);
+      if (reorder) refresh_servers();
+      else refresh_commands();
       for (auto& [id, win] : bundle_steps_windows_) {
         if (win) win->refresh();
       }
@@ -344,6 +452,7 @@ void AppFrame::build_menu() {
   file->AppendSeparator();
   file->Append(1003, L"Экспорт…");
   file->Append(1004, L"Импорт…");
+  file->Append(1007, L"Восстановить профиль из копии…");
   file->AppendSeparator();
   file->Append(wxID_EXIT, L"Выход");
   menu_bar_->AddMenu(L"Файл", file);
@@ -369,6 +478,7 @@ void AppFrame::build_menu() {
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { set_workspace_mode(WorkspaceMode::Backup); }, 1006);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { export_config(); }, 1003);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { import_config(); }, 1004);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { restore_profile(); }, 1007);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { Close(); }, wxID_EXIT);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { open_settings(); }, 1010);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) {
@@ -502,7 +612,16 @@ void AppFrame::build_ui() {
   add_btn(cbtns, gadd);
   add_btn(cbtns, run_pair);
   auto* gs = new wxBoxSizer(wxVERTICAL);
+  auto* command_search_row = new wxBoxSizer(wxHORIZONTAL);
+  command_search_ = new wxTextCtrl(groups_page, wxID_ANY);
+  command_search_->SetHint(L"Поиск команд по названию и тексту");
+  search_all_groups_ = new ThemedCheckBox(groups_page, wxID_ANY, L"Все группы");
+  command_search_row->Add(command_search_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
+  command_search_row->Add(search_all_groups_, 0, wxALIGN_CENTER_VERTICAL);
+  gs->Add(command_search_row, 0, wxEXPAND | wxBOTTOM, gap);
   gs->Add(groups_nb_, 1, wxEXPAND);
+  command_search_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { refresh_commands(); });
+  search_all_groups_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { refresh_commands(); });
   command_details_ = new wxTextCtrl(groups_page, wxID_ANY, L"", wxDefaultPosition, FromDIP(wxSize(-1, 100)),
                                     wxTE_MULTILINE | wxTE_READONLY);
   command_details_->SetName(L"Детали команды");
@@ -625,8 +744,16 @@ void AppFrame::build_ui() {
   auto* clear = make_button(outp, L"Очистить", BtnIcon::Clear);
   auto* jbtn = make_button(outp, L"Журнал", BtnIcon::List);
   auto* out_card = new RoundedCard(outp);
-  output_ = new wxTextCtrl(out_card, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
-                           wxTE_MULTILINE | wxTE_READONLY | wxTE_RICH2 | wxTE_WORDWRAP | wxBORDER_NONE);
+  auto* run_output = new RunOutput(out_card);
+  output_ = run_output;
+  auto* follow_output = make_button(outp, L"К последним строкам", BtnIcon::None);
+  follow_output->Hide();
+  follow_output->Bind(wxEVT_BUTTON, [run_output](wxCommandEvent&) { run_output->follow_output(); });
+  run_output->on_follow_changed = [follow_output](bool following) {
+    if (follow_output->IsShown() == !following) return;
+    follow_output->Show(!following);
+    follow_output->GetParent()->Layout();
+  };
   style_text(output_, true);
   auto* out_card_sz = new wxBoxSizer(wxVERTICAL);
   out_card_sz->Add(output_, 1, wxEXPAND);
@@ -639,6 +766,7 @@ void AppFrame::build_ui() {
   ot->Add(cwd_label_, 1, wxALIGN_CENTER_VERTICAL);
   ot->Add(cwd_reset_, 0, wxALIGN_CENTER_VERTICAL | wxLEFT, pad);
   ot->AddStretchSpacer();
+  ot->Add(follow_output, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
   ot->Add(jbtn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
   ot->Add(clear, 0, wxALIGN_CENTER_VERTICAL);
   auto* os = new wxBoxSizer(wxVERTICAL);
@@ -789,8 +917,8 @@ void AppFrame::build_ui() {
     refresh_servers();
   });
   auto refresh_server_context = [this](wxListEvent&) {
+    sync_quick_draft();
     server_selection_required_ = selected_server() == nullptr;
-    reset_quick_history_nav();
     rebuild_group_tabs();
     refresh_commands();
     activate_shell_for_selected();
@@ -863,7 +991,10 @@ void AppFrame::build_ui() {
   gadd->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { add_group(); });
   groups_nb_->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent& e) {
     if (updating_groups_) return;
-    if (config_.settings.quick_history_per_group) reset_quick_history_nav();
+    if (config_.settings.quick_history_per_group) {
+      if (quick_hist_pos_ >= 0) quick_->ChangeValue(wxString::FromUTF8(quick_draft_));
+      reset_quick_history_nav();
+    }
     attach_commands_page(e.GetSelection());
     if (auto* s = selected_server()) {
       config_.settings.last_group_by_server[s->id] = current_group_id();
@@ -939,9 +1070,10 @@ void AppFrame::build_ui() {
     if ((config_.settings.confirm_before_run || s->environment == ServerEnvironment::Production) &&
         !ask_confirm(this, L"Разовая команда", L"VPS: " + server_target(*s), L"Запустить", false,
                      BtnIcon::Play, wxString::FromUTF8(cmd))) return;
-    push_quick_history(cmd);
-    run_command(*s, cmd, config_.settings.default_command_timeout, true, "разовая команда", "", "quick");
-    quick_->ChangeValue(wxEmptyString);
+    if (run_command(*s, cmd, config_.settings.default_command_timeout, true, "разовая команда", "", "quick")) {
+      push_quick_history(cmd);
+      quick_->ChangeValue(wxEmptyString);
+    }
   });
   quick_->Bind(wxEVT_TEXT_ENTER, [this, qrun](wxCommandEvent&) {
     wxCommandEvent ev(wxEVT_BUTTON);
@@ -1592,6 +1724,24 @@ std::string AppFrame::quick_history_key() {
   return s->id + '\x1f' + current_group_id();
 }
 
+void AppFrame::sync_quick_draft() {
+  const auto* server = selected_server();
+  const auto id = server ? server->id : std::string{};
+  if (!quick_) return;
+  quick_->Enable(!id.empty());
+  if (id == quick_server_id_) return;
+  if (!quick_server_id_.empty()) {
+    const auto value = quick_hist_pos_ >= 0 ? quick_draft_ : std::string(quick_->GetValue().utf8_string());
+    if (value.empty()) quick_drafts_.erase(quick_server_id_);
+    else quick_drafts_[quick_server_id_] = value;
+  }
+  quick_server_id_ = id;
+  reset_quick_history_nav();
+  const auto draft = quick_drafts_.find(id);
+  quick_->ChangeValue(draft == quick_drafts_.end() ? wxString{} : wxString::FromUTF8(draft->second));
+  quick_->SetInsertionPointEnd();
+}
+
 void AppFrame::reset_quick_history_nav() {
   quick_hist_pos_ = -1;
   quick_draft_.clear();
@@ -1709,21 +1859,31 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
     else if (!filter_changed && !server_selection_required_) keep = config_.settings.last_server_id;
   }
   servers_->DeleteAllItems();
-  const std::string q = to_lower(server_filter_);
+  const auto q = wxString::FromUTF8(server_filter_).Lower();
   long sel = -1;
   long row = 0;
   bool any_active = false;
   bool any_archived = false;
-  for (std::size_t i = 0; i < config_.servers.size(); ++i) {
+  std::vector<std::size_t> order;
+  order.reserve(config_.servers.size());
+  for (std::size_t i = 0; i < config_.servers.size(); ++i) order.push_back(i);
+  if (config_.settings.sort_servers_by_usage && !show_archived_servers_) {
+    const auto usage = [this](std::size_t index) {
+      auto it = server_usage_.find(config_.servers[index].id);
+      return it == server_usage_.end() ? 0 : it->second;
+    };
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return usage(a) > usage(b); });
+  }
+  for (const auto i : order) {
     const auto& s = config_.servers[i];
     if (s.archived) any_archived = true;
     else any_active = true;
     if (s.archived != show_archived_servers_) continue;
     if (!q.empty()) {
-      auto hay = to_lower(s.name + " " + s.username + " " + s.host + " " + s.provider + " " + s.notes + " " +
-                           server_environment_label(s.environment) + " " +
-                          s.created_at);
-      if (hay.find(q) == std::string::npos) continue;
+      const auto hay = wxString::FromUTF8(s.name + " " + s.username + " " + s.host + " " + s.provider +
+                                        " " + s.notes + " " + server_environment_label(s.environment) + " " +
+                                        s.created_at).Lower();
+      if (!hay.Contains(q)) continue;
     }
     // Данные строки — индекс в config_.servers; selected_server() читает именно его,
     // поэтому фильтрация не ломает соответствие строки и сервера.
@@ -1732,6 +1892,7 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
              {{"name", wxString::FromUTF8(s.name)},
               {"host", wxString::FromUTF8(s.username + "@" + s.host + ":" + std::to_string(s.port))},
               {"provider", wxString::FromUTF8(s.provider.empty() ? "—" : s.provider)},
+              {"environment", wxString::FromUTF8(server_environment_label(s.environment))},
               {"health", L""}});
     servers_->SetItemPtrData(row, static_cast<wxUIntPtr>(i));
     wxColour row_colour = Theme::text();
@@ -1786,6 +1947,7 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
     servers_->set_empty_hint(L"");
   }
   if (sel >= 0) servers_->SetItemState(sel, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+  sync_quick_draft();
   rebuild_group_tabs();
   refresh_commands();
   apply_server_appearance();
@@ -1952,11 +2114,19 @@ void AppFrame::refresh_commands() {
     refresh_bundles();
     return;
   }
-  auto cmds = config_.commands_for(s->id, group);
+  const auto query = command_search_->GetValue().Strip(wxString::both).Lower();
+  const bool searching = !query.empty();
+  auto cmds = searching && search_all_groups_->GetValue() ? config_.commands_for(s->id) :
+                                                           config_.commands_for(s->id, group);
+  if (searching) {
+    std::erase_if(cmds, [&query](const Command& c) {
+      return !wxString::FromUTF8(c.name + "\n" + c.command).Lower().Contains(query);
+    });
+  }
   add_command_btn_->SetLabel(cmds.empty() ? L"Добавить команду" : L"Добавить");
   presets_btn_->SetLabel(cmds.empty() ? L"Выбрать пресет…" : L"Пресеты…");
   if (cmds.empty()) {
-    commands_->set_empty_hint(L"В этой группе ещё нет команд.");
+    commands_->set_empty_hint(searching ? L"Команды не найдены." : L"В этой группе ещё нет команд.");
   } else {
     commands_->set_empty_hint(L"");
   }
@@ -2464,7 +2634,7 @@ void AppFrame::append_output(const std::string& text, const wxColour* colour) {
     refresh_output_context(false);
   }
   output_->SetDefaultStyle(wxTextAttr(colour ? *colour : Theme::text()));
-  output_->AppendText(wxString::FromUTF8(text));
+  static_cast<RunOutput*>(output_)->append_chunk(wxString::FromUTF8(text));
 }
 
 TerminalView* AppFrame::active_terminal() {
@@ -2720,6 +2890,11 @@ void AppFrame::init_run_controllers() {
   rh.append_output = [this](const std::string& text, const wxColour* colour) { append_output(text, colour); };
   rh.set_busy = [this](bool v) { set_busy(v); };
   rh.queue_changed = [this] { update_queue_button(); };
+  rh.confirm_duplicate = [this](const std::string& label, std::size_t position) {
+    const auto message = wxString::Format(L"Такой запуск уже ожидает под номером %zu.\n%s",
+                                           position, wxString::FromUTF8(label));
+    return ask_confirm(this, L"Повтор в очереди", message, L"Добавить ещё раз", false, BtnIcon::Plus);
+  };
   rh.output_context = [this](const JournalEntry& entry, bool finished) {
     active_output_entry_ = entry;
     if (!finished) return;
@@ -2983,7 +3158,10 @@ void AppFrame::update_command_details() {
   if (show) {
     const auto& cmd = *selected.front();
     auto directory = cmd.cd_before_run ? command_run_working_dir(config_, cmd) : std::string{};
-    auto text = L"Каталог: " + (directory.empty() ? wxString(L"текущий на VPS") : wxString::FromUTF8(directory));
+    const auto* group = config_.group_by_id(cmd.group_id);
+    const auto group_name = group ? wxString::FromUTF8(group->name) : wxString(L"Общее");
+    auto text = L"Группа: " + group_name + L"  ·  Каталог: " +
+                (directory.empty() ? wxString(L"текущий на VPS") : wxString::FromUTF8(directory));
     if (auto it = command_stats_.find(cmd.id); it != command_stats_.end()) {
       text += wxString::Format(L"  ·  Запусков: %d", it->second.run_count);
       text += L"  ·  Среднее время: " + wxString::FromUTF8(format_duration(it->second.average_sec));
@@ -3052,9 +3230,8 @@ void AppFrame::request_saved_runs() {
   for (auto* c : cmds) {
     if (!c) continue;
     if (!confirm_saved_run(this, *c, *s)) continue;
-    run_command(*s, c->command, c->timeout_sec, c->login_shell, c->name, c->id, "command", {},
-                command_run_working_dir(config_, *c), c->cd_before_run);
-    ++started;
+    if (run_command(*s, c->command, c->timeout_sec, c->login_shell, c->name, c->id, "command", {},
+                    command_run_working_dir(config_, *c), c->cd_before_run)) ++started;
   }
   if (started > 0 && config_.settings.advance_command_after_run && cmds.size() == 1) {
     advance_command_selection();
@@ -3062,6 +3239,7 @@ void AppFrame::request_saved_runs() {
 }
 
 void AppFrame::move_selected_command(int delta) {
+  if (command_search_ && !command_search_->GetValue().Strip(wxString::both).empty()) return;
   auto* c = selected_command();
   if (!c || !config_.move_command(c->id, delta)) return;
   clear_command_sort();
@@ -3089,11 +3267,11 @@ void AppFrame::advance_command_selection() {
   update_command_details();
 }
 
-void AppFrame::run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
+bool AppFrame::run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
                            const std::string& title, const std::string& command_id, const std::string& kind,
                            std::function<void(int code, std::string status)> on_done, std::string working_dir,
                            bool cd_before_run, std::string remote_shell) {
-  if (!runs_) return;
+  if (!runs_) return false;
   std::string shell = remote_shell;
   if (shell.empty()) {
     if (auto* c = command_id.empty() ? nullptr : config_.command_by_id(command_id)) {
@@ -3102,7 +3280,7 @@ void AppFrame::run_command(const Server& server, const std::string& command, int
       shell = normalize_remote_shell(server.remote_shell);
     }
   }
-  runs_->run_command(server, command, timeout, login_shell, title, command_id, kind, std::move(on_done),
+  return runs_->run_command(server, command, timeout, login_shell, title, command_id, kind, std::move(on_done),
                      std::move(working_dir), cd_before_run, shell);
 }
 
@@ -3369,7 +3547,7 @@ void AppFrame::import_config() {
   if (dlg.ShowModal() != wxID_OK) return;
   const wxString filename = wxFileName(dlg.GetPath()).GetFullName();
   try {
-    auto data = read_export(std::filesystem::path(dlg.GetPath().utf8_string()));
+    auto data = read_export(std::filesystem::path(dlg.GetPath().ToStdWstring()));
     const auto preview = list_export_servers(data);
     const bool has_settings = data.contains("settings") && data["settings"].is_object();
     const ImportChoice opt = ask_import_options(this, filename, preview, has_settings);
@@ -3385,12 +3563,152 @@ void AppFrame::import_config() {
     auto filtered = filter_export_servers(std::move(data), opt.servers);
     if (!opt.settings) filtered.erase("settings");
     const char* how = opt.mode == ImportApply::Merge ? "merge" : "replace";
-    auto result = import_into_config(config_, filtered, how, opt.settings);
+    Config proposed = config_;
+    const auto result = import_into_config(proposed, filtered, how, opt.settings);
+    const bool merge = opt.mode == ImportApply::Merge;
+    auto details = merge ? profile_inventory(proposed, &config_) :
+        L"Текущий состав, который будет заменён\n" + profile_inventory(config_) +
+        L"\nСостав после импорта\n" + profile_inventory(proposed);
+    if (result.settings_applied) details += L"\nНастройки из файла будут применены.";
+    const auto summary = wxString::Format(L"%s\nДобавится VPS: %d. Команд: %d. Связок: %d.",
+        merge ? L"Добавление к текущему профилю" : L"Замена текущего профиля",
+        result.servers_added, result.commands_added, result.bundles_added);
+    if (!ask_confirm(this, L"Предпросмотр импорта", summary, L"Применить импорт", false,
+                     BtnIcon::Import, details)) return;
+    import_into_config(config_, filtered, how, opt.settings);
     persist();
     refresh_servers();
     wxMessageBox(wxString::FromUTF8(format_import_summary(result, how)), L"Импорт");
   } catch (const std::exception& exc) {
     wxMessageBox(wxString::FromUTF8(exc.what()), L"Импорт", wxOK | wxICON_ERROR);
+  }
+}
+
+void AppFrame::restore_profile() {
+  const auto idle = [this] {
+    return !busy_ && !runs_->has_queue() && !files_busy() &&
+           (!health_ || !health_->worker_busy()) && (!backups_ || !backups_->worker_busy());
+  };
+  if (!idle()) {
+    wxMessageBox(L"Дождитесь завершения активных и ожидающих операций.", L"Восстановление профиля",
+                 wxOK | wxICON_INFORMATION, this);
+    return;
+  }
+  try {
+    const auto files = list_config_backups(backups_dir());
+    if (files.empty()) {
+      wxMessageBox(L"Локальных копий профиля пока нет.", L"Восстановление профиля", wxOK | wxICON_INFORMATION, this);
+      return;
+    }
+    wxArrayString choices;
+    for (const auto& file : files) {
+      const auto stem = wxString(file.stem().wstring());
+      auto name = stem.Mid(7, 4) + L"-" + stem.Mid(11, 2) + L"-" + stem.Mid(13, 2) +
+                  L" " + stem.Mid(16, 2) + L":" + stem.Mid(18, 2) + L":" + stem.Mid(20, 2);
+      if (stem.length() > 22) name += L" · копия " + stem.Mid(23);
+      choices.Add(name);
+    }
+    wxSingleChoiceDialog choose(this, L"Выберите копию для просмотра состава.", L"Восстановление профиля", choices);
+    if (choose.ShowModal() != wxID_OK || choose.GetSelection() == wxNOT_FOUND) return;
+    const auto path = files[static_cast<std::size_t>(choose.GetSelection())];
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path))) {
+      throw std::runtime_error("Выбранная копия больше недоступна.");
+    }
+    const auto snapshot = read_text_file(path);
+    const auto contents = nlohmann::json::parse(snapshot, nullptr, true, true);
+    if (!contents.is_object() || !contents.contains("servers") || !contents["servers"].is_array()) {
+      throw std::runtime_error("Копия не содержит корректного списка VPS.");
+    }
+    auto restored = load_config_from(path);
+    if (read_text_file(path) != snapshot) throw std::runtime_error("Копия изменилась во время чтения.");
+    for (const auto& job : config_.backup_jobs) {
+      if (!job.cron_installed) continue;
+      const auto* saved = restored.backup_job_by_id(job.id);
+      const auto* source = config_.server_by_id(job.source_server_id);
+      const auto* same_source = restored.server_by_id(job.source_server_id);
+      if (!saved || !saved->cron_installed || saved->source_server_id != job.source_server_id ||
+          !source || !same_source || server_address(*same_source) != server_address(*source)) {
+        wxMessageBox(L"Эта копия не содержит действующее серверное расписание. Снимите его перед восстановлением.",
+                     L"Восстановление профиля", wxOK | wxICON_WARNING, this);
+        return;
+      }
+    }
+    const auto summary = wxString::Format(L"VPS: %zu · группы: %zu · команды: %zu · связки: %zu\n"
+                                         L"Задания бэкапа: %zu\nПеред заменой будет создана копия текущего профиля.\n"
+                                         L"Открытые Shell и SFTP будут закрыты.",
+                                         restored.servers.size(), restored.groups.size(), restored.commands.size(),
+                                         restored.bundles.size(), restored.backup_jobs.size());
+    if (!ask_confirm(this, L"Состав сохранённого профиля", summary, L"Восстановить", false,
+                     BtnIcon::Repeat, profile_inventory(restored))) return;
+
+    SessionVault restored_vault;
+    if (restored.has_vault) {
+      const auto* current = vault_.meta();
+      if (current && current->verifier == restored.vault.verifier && current->salt == restored.vault.salt &&
+          current->iterations == restored.vault.iterations && current->kdf == restored.vault.kdf) {
+        restored_vault = vault_;
+      } else {
+        wxPasswordEntryDialog password(this, L"Введите мастер-пароль, которым защищена выбранная копия.",
+                                       L"Открыть копию профиля");
+        if (password.ShowModal() != wxID_OK) return;
+        if (!restored_vault.unlock(std::string(password.GetValue().utf8_string()), restored.vault)) {
+          throw std::runtime_error("Пароль не подходит к выбранной копии.");
+        }
+      }
+      unlock_secrets(restored, restored_vault);
+    }
+    if (!idle()) {
+      throw std::runtime_error("Профиль занят. Дождитесь завершения операций и повторите восстановление.");
+    }
+    if (!persist()) throw std::runtime_error(config_save_error_);
+    AppSettings forced;
+    forced.backup_enabled = true;
+    const auto backup = maybe_backup_config(config_path(), backups_dir(), forced, unix_now(),
+                                           {0, std::numeric_limits<int>::max()});
+    if (!backup.made) throw std::runtime_error("Не удалось создать копию текущего профиля: " + backup.error);
+    restored.settings.last_backup = forced.last_backup;
+    save_config(restored, restored_vault);
+
+    set_workspace_mode(WorkspaceMode::Commands, false);
+    stop_all_shells();
+    for (auto& [id, slot] : shells_) if (slot.terminal) slot.terminal->Destroy();
+    shells_.clear();
+    shell_output_entries_.clear();
+    active_output_entry_ = {};
+    output_entry_ = {};
+    output_->Clear();
+    refresh_output_context(false);
+    for (auto& [id, files] : files_windows_) if (files) files->Destroy();
+    files_windows_.clear();
+    for (auto& [id, window] : bundle_steps_windows_) if (window) window->Destroy();
+    bundle_steps_windows_.clear();
+    bundle_attempts_.clear();
+    remote_cwd_.clear();
+    quick_drafts_.clear();
+    quick_server_id_.clear();
+    quick_->ChangeValue(L"");
+    reset_quick_history_nav();
+    server_selection_required_ = false;
+    server_search_->ChangeValue(L"");
+    server_filter_.clear();
+    server_archive_cb_->SetValue(false);
+    show_archived_servers_ = false;
+    servers_section_->SetLabel(L"VPS-серверы");
+    config_ = std::move(restored);
+    vault_ = std::move(restored_vault);
+    journal_->max_entries = config_.settings.journal_max_entries;
+    if (master_pw_menu_item_) {
+      master_pw_menu_item_->SetItemLabel(config_.has_vault ? L"Сменить мастер-пароль…" : L"Задать мастер-пароль…");
+    }
+    apply_ui_theme();
+    rebuild_extra_tools();
+    if (backup_panel_) backup_panel_->reload();
+    if (health_) health_->reevaluate_cached();
+    status_->SetLabel(L"Профиль восстановлен");
+    wxMessageBox(L"Профиль восстановлен. Копия предыдущей версии: " + wxString(backup.path.filename().wstring()),
+                 L"Восстановление профиля", wxOK | wxICON_INFORMATION, this);
+  } catch (const std::exception& exc) {
+    wxMessageBox(wxString::FromUTF8(exc.what()), L"Восстановление профиля", wxOK | wxICON_ERROR, this);
   }
 }
 

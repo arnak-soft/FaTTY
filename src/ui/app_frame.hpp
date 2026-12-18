@@ -94,7 +94,7 @@ class AppFrame : public wxFrame {
   Command* selected_command();
   std::vector<Command*> selected_commands();
   Bundle* selected_bundle();
-  void run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
+  bool run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
                    const std::string& title, const std::string& command_id, const std::string& kind,
                    std::function<void(int code, std::string status)> on_done = {},
                    std::string working_dir = {}, bool cd_before_run = false, std::string remote_shell = {});
@@ -135,12 +135,14 @@ class AppFrame : public wxFrame {
   std::string quick_history_key();
   void push_quick_history(const std::string& cmd);
   void reset_quick_history_nav();
+  void sync_quick_draft();
   bool navigate_quick_history(int delta);
   void rebuild_extra_tools();
   void show_servers_context_menu(long row);
   void reveal_selected_server_password();
   void export_config(const std::string& preselect_server_id = {});
   void import_config();
+  void restore_profile();
   void show_commands_context_menu(long row);
   void show_bundles_context_menu(long row);
   void show_group_tab_context_menu(int tab_index);
@@ -162,6 +164,7 @@ class AppFrame : public wxFrame {
   std::map<std::string, std::string> remote_cwd_;
   std::map<std::string, CommandRunStats> command_stats_;
   std::map<std::string, CommandRunStats> bundle_stats_;
+  std::map<std::string, int> server_usage_;
   std::map<std::string, BundleAttempt> bundle_attempts_;
   bool busy_ = false;
   std::string busy_server_id_;
@@ -231,6 +234,8 @@ class AppFrame : public wxFrame {
   /// −1 — черновик в поле; иначе индекс в векторе истории (0 = самая старая).
   int quick_hist_pos_ = -1;
   std::string quick_draft_;
+  std::string quick_server_id_;
+  std::map<std::string, std::string> quick_drafts_;
   JournalEntry active_output_entry_;
   JournalEntry output_entry_;
   std::map<std::string, JournalEntry> shell_output_entries_;
@@ -266,6 +271,8 @@ class AppFrame : public wxFrame {
   RoundButton* add_command_btn_{};
   RoundButton* presets_btn_{};
   wxTextCtrl* command_details_{};
+  wxTextCtrl* command_search_{};
+  ThemedCheckBox* search_all_groups_{};
   RoundButton* bundle_run_btn_{};
   wxTimer title_quirk_timer_;
   std::string title_before_quirk_;

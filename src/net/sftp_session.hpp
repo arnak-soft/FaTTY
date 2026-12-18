@@ -85,7 +85,7 @@ class SFTPSession {
   FileBytes read_file(const std::string& remote_name, long long known_size = -1, ProgressCb on_progress = {});
   /// Записывает через временный файл. Если expected_mtime >= 0, проверяет версию перед заменой.
   void write_file(const std::string& remote_name, std::string_view data, long long expected_mtime = -1,
-                  ProgressCb on_progress = {});
+                  ProgressCb on_progress = {}, long long expected_size = -1);
 
   std::string remote_cwd;
 

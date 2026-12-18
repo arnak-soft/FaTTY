@@ -126,6 +126,17 @@ void test_vps_backup() {
 
   auto cron = build_cron_script(job, s);
   expect(cron.find("#!/usr/bin/env bash") != std::string::npos, "cron shebang");
+  expect(cron.find("trap record_result EXIT") != std::string::npos, "cron records successful and failed runs");
+  expect(cron.find("__FATTY_ARCHIVE_OUTPUT__") == std::string::npos &&
+         cron.find("\"$ARCHIVE\"") != std::string::npos, "cron quotes the resolved archive name");
+  const auto archive = "/var/backups/" + backup_archive_basename(job, 1731490000);
+  const auto ok = parse_cron_result("FATTY-CRON-1\n1731490000\n1731490005\n0\n83\n" + archive + "\n", job.id);
+  expect(ok && ok->bytes == 83 && ok->archive_path == archive, "verified cron metadata parses");
+  const auto failed = parse_cron_result("FATTY-CRON-1\n1731490000\n1731490005\n2\n0\n\n", job.id);
+  expect(failed && failed->exit_code == 2 && failed->archive_path.empty(), "cron failure records no archive");
+  expect(!parse_cron_result("FATTY-CRON-1\n1731490000\n1731490005\n0\n83\n/tmp/different.tar.gz\n", job.id),
+         "cron refuses archive belonging to another job");
+  expect(!parse_cron_result("FATTY-CRON-1\n1731490000\n1731490005\n0\n83\n", job.id), "reject partial cron result");
   expect(cron_entry_line(job).find("fatty-backup-") != std::string::npos, "cron entry tag");
 }
 

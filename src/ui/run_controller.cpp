@@ -6,9 +6,33 @@
 #include <wx/app.h>
 #include <wx/textctrl.h>
 
+#include <algorithm>
 #include <thread>
 
 namespace fatty {
+
+namespace {
+
+bool same_step(const Command& a, const Command& b) {
+  return a.id == b.id && a.group_id == b.group_id && a.command == b.command &&
+         a.working_dir == b.working_dir && a.cd_before_run == b.cd_before_run &&
+         a.remote_shell == b.remote_shell && a.login_shell == b.login_shell &&
+         a.timeout_sec == b.timeout_sec;
+}
+
+bool same_pending_launch(const QueuedJob& a, const QueuedJob& b) {
+  if (a.type != b.type || a.server.id != b.server.id || a.server.host != b.server.host ||
+      a.server.port != b.server.port || a.server.username != b.server.username) return false;
+  if (a.type == QueuedJob::Type::Bundle) {
+    return a.bundle_id == b.bundle_id && a.interval_sec == b.interval_sec &&
+           std::equal(a.bundle_cmds.begin(), a.bundle_cmds.end(), b.bundle_cmds.begin(),
+                      b.bundle_cmds.end(), same_step);
+  }
+  return a.command == b.command && a.working_dir == b.working_dir && a.cd_before_run == b.cd_before_run &&
+         a.remote_shell == b.remote_shell && a.login_shell == b.login_shell && a.timeout == b.timeout;
+}
+
+}  // namespace
 
 RunController::RunController(Host host) : host_(std::move(host)) {}
 
@@ -41,7 +65,14 @@ void RunController::remove_queued_job(std::uint64_t id) {
   if (host_.queue_changed) host_.queue_changed();
 }
 
-void RunController::enqueue_job(QueuedJob job, const std::string& label) {
+bool RunController::enqueue_job(QueuedJob job, const std::string& label) {
+  const auto duplicate = std::find_if(run_queue_.begin(), run_queue_.end(), [&job](const QueuedJob& queued) {
+    return same_pending_launch(job, queued);
+  });
+  if (duplicate != run_queue_.end() && host_.confirm_duplicate) {
+    const auto position = static_cast<std::size_t>(std::distance(run_queue_.begin(), duplicate)) + 1;
+    if (!host_.confirm_duplicate(label, position)) return false;
+  }
   job.id = next_job_id_++;
   run_queue_.push_back(std::move(job));
   const wxColour meta = Theme::meta();
@@ -49,6 +80,8 @@ void RunController::enqueue_job(QueuedJob job, const std::string& label) {
     host_.append_output("В очередь: " + label + " (" + std::to_string(run_queue_.size()) + ")\n", &meta);
   }
   if (host_.queue_changed) host_.queue_changed();
+  if (!is_occupied() && !queue_paused_) pump_run_queue();
+  return true;
 }
 
 void RunController::pump_run_queue() {
@@ -96,7 +129,7 @@ void RunController::run_bundle(const Server& server, const std::string& bundle_i
   }
 }
 
-void RunController::run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
+bool RunController::run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
                                 const std::string& title, const std::string& command_id, const std::string& kind,
                                 std::function<void(int code, std::string status)> on_done, std::string working_dir,
                                 bool cd_before_run, std::string_view remote_shell) {
@@ -114,11 +147,11 @@ void RunController::run_command(const Server& server, const std::string& command
     job.working_dir = std::move(working_dir);
     job.cd_before_run = cd_before_run;
     job.remote_shell = std::string(remote_shell);
-    enqueue_job(std::move(job), title + "  •  " + server.name);
-    return;
+    return enqueue_job(std::move(job), title + "  •  " + server.name);
   }
   start_ssh_run(server, command, timeout, login_shell, title, command_id, kind, std::move(on_done),
                 std::move(working_dir), cd_before_run, std::string(remote_shell));
+  return true;
 }
 
 void RunController::start_ssh_run(Server server, std::string command, int timeout, bool login_shell, std::string title,

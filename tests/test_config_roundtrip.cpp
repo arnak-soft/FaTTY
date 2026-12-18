@@ -51,6 +51,7 @@ void test_config_roundtrip() {
   cfg.settings.extra_programs.push_back(tool);
   cfg.settings.last_group_by_server[s.id] = grp.id;
   cfg.settings.extended_command_columns = true;
+  cfg.settings.sort_servers_by_usage = true;
   cfg.settings.console_collapsed = true;
   cfg.settings.health_auto = true;
   cfg.settings.health_interval_sec = 3600;
@@ -84,6 +85,7 @@ void test_config_roundtrip() {
   expect(loaded.servers[0].remote_shell == "sh", "roundtrip server shell");
   expect(loaded.servers[0].environment == ServerEnvironment::Production, "roundtrip production environment");
   expect(loaded.settings.extended_command_columns, "roundtrip extended command columns");
+  expect(loaded.settings.sort_servers_by_usage, "roundtrip automatic VPS ordering preference");
   expect(loaded.settings.console_collapsed, "roundtrip console collapsed");
   const auto export_path = dir / "export.json";
   write_export(export_path, cfg, false, false);
@@ -135,6 +137,7 @@ void test_config_roundtrip() {
   atomic_write_text(legacy_path, legacy.dump(2));
   Config migrated = load_config_from(legacy_path);
   expect(migrated.servers[0].environment == ServerEnvironment::Unspecified, "legacy server environment default");
+  expect(!migrated.settings.sort_servers_by_usage, "automatic VPS ordering is opt-in");
   expect(!migrated.settings.extended_command_columns && !migrated.settings.console_collapsed,
          "legacy layout defaults to compact columns and open console");
   expect(migrated.groups.size() == 1, "legacy folders -> groups");

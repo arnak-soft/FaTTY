@@ -3,10 +3,12 @@
 #include "core/paths.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
 #include <vector>
 
 namespace fatty {
@@ -26,19 +28,28 @@ std::string backup_stamp(double unix_ts) {
   return ss.str();
 }
 
-std::filesystem::path unique_backup_path(const std::filesystem::path& dir, const std::string& stamp) {
-  auto path = dir / ("config-" + stamp + ".json");
-  if (!std::filesystem::exists(path)) return path;
-  for (int n = 2; n < 1000; ++n) {
-    auto candidate = dir / ("config-" + stamp + "-" + std::to_string(n) + ".json");
-    if (!std::filesystem::exists(candidate)) return candidate;
-  }
-  return path;
+int backup_sequence(std::string_view stem) {
+  if (!stem.starts_with("config-") || stem.size() < 22 || stem[15] != '-') return 0;
+  const auto digits = [](unsigned char ch) { return ch >= '0' && ch <= '9'; };
+  if (!std::all_of(stem.begin() + 7, stem.begin() + 15, digits) ||
+      !std::all_of(stem.begin() + 16, stem.begin() + 22, digits)) return 0;
+  if (stem.size() == 22) return 1;
+  if (stem[22] != '-') return 0;
+  int sequence = 0;
+  const auto end = stem.data() + stem.size();
+  const auto parsed = std::from_chars(stem.data() + 23, end, sequence);
+  return parsed.ec == std::errc{} && parsed.ptr == end && sequence >= 2 ? sequence : 0;
 }
 
-bool is_backup_file(const std::filesystem::path& path) {
-  auto name = path.filename().string();
-  return name.rfind("config-", 0) == 0 && path.extension() == ".json";
+std::filesystem::path unique_backup_path(const std::filesystem::path& dir, const std::string& stamp) {
+  const auto prefix = "config-" + stamp;
+  for (const auto& file : list_config_backups(dir)) {
+    const auto stem = file.stem().string();
+    if (!stem.starts_with(prefix)) continue;
+    const auto sequence = static_cast<long long>(backup_sequence(stem)) + 1;
+    return dir / (prefix + "-" + std::to_string(sequence) + ".json");
+  }
+  return dir / (prefix + ".json");
 }
 
 }  // namespace
@@ -48,25 +59,42 @@ const std::filesystem::path& backups_dir() {
   return path;
 }
 
-void prune_backups(const std::filesystem::path& dest_dir, int keep) {
-  if (keep < 1 || !std::filesystem::exists(dest_dir)) return;
+std::vector<std::filesystem::path> list_config_backups(const std::filesystem::path& directory) {
   struct Item {
     std::filesystem::path path;
-    std::filesystem::file_time_type mtime;
+    std::string stamp;
+    int sequence;
   };
   std::vector<Item> items;
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(dest_dir, ec)) {
-    if (ec) break;
-    if (!entry.is_regular_file(ec) || !is_backup_file(entry.path())) continue;
-    auto mtime = entry.last_write_time(ec);
-    if (ec) continue;
-    items.push_back({entry.path(), mtime});
+  if (!std::filesystem::exists(directory)) return {};
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    if (entry.path().extension() != ".json" || !std::filesystem::is_regular_file(entry.symlink_status())) continue;
+    const auto stem = entry.path().stem().u8string();
+    const std::string_view name(reinterpret_cast<const char*>(stem.data()), stem.size());
+    const int sequence = backup_sequence(name);
+    if (sequence > 0) items.push_back({entry.path(), std::string(name.substr(7, 15)), sequence});
   }
-  if (static_cast<int>(items.size()) <= keep) return;
-  std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.mtime > b.mtime; });
-  for (std::size_t i = static_cast<std::size_t>(keep); i < items.size(); ++i) {
-    std::filesystem::remove(items[i].path, ec);
+  std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+    if (a.stamp != b.stamp) return a.stamp > b.stamp;
+    return a.sequence > b.sequence;
+  });
+  std::vector<std::filesystem::path> files;
+  files.reserve(items.size());
+  for (auto& item : items) files.push_back(std::move(item.path));
+  return files;
+}
+
+void prune_backups(const std::filesystem::path& dest_dir, int keep) {
+  if (keep < 1) return;
+  std::vector<std::filesystem::path> files;
+  try {
+    files = list_config_backups(dest_dir);
+  } catch (const std::filesystem::filesystem_error&) {
+    return;
+  }
+  std::error_code ec;
+  for (std::size_t i = static_cast<std::size_t>(keep); i < files.size(); ++i) {
+    std::filesystem::remove(files[i], ec);
   }
 }
 
@@ -90,7 +118,7 @@ BackupResult maybe_backup_config(const std::filesystem::path& source, const std:
     return result;
   }
   auto dest = unique_backup_path(dest_dir, backup_stamp(now_unix));
-  std::filesystem::copy_file(source, dest, std::filesystem::copy_options::overwrite_existing, ec);
+  std::filesystem::copy_file(source, dest, std::filesystem::copy_options::none, ec);
   if (ec) {
     result.error = ec.message();
     return result;

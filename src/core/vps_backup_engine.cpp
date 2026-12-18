@@ -475,6 +475,19 @@ BackupRunResult BackupEngine::install_cron(BackupJob& job, const Config& config,
   return result;
 }
 
+std::optional<CronRunRecord> BackupEngine::read_cron_result(const BackupJob& job, const Config& config) {
+  const auto* server = config.server_by_id(job.source_server_id);
+  if (!server) throw SSHError("Исходный VPS не найден");
+  SFTPSession sftp;
+  sftp.connect(*server);
+  const auto name = cron_result_remote_name(job);
+  if (!sftp.exists(name)) return {};
+  const auto data = sftp.read_file(name, -1);
+  auto run = parse_cron_result(data.data, job.id);
+  if (!run) throw SFTPError("Не удалось прочитать результат cron: неизвестный формат.");
+  return run;
+}
+
 BackupRunResult BackupEngine::uninstall_cron(BackupJob& job, const Config& config, LogCb on_log) {
   BackupRunResult result;
   const Server* source = config.server_by_id(job.source_server_id);

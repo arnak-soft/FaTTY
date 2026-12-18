@@ -4,6 +4,7 @@
 #include "core/util.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <cmath>
 #include <ctime>
@@ -62,6 +63,7 @@ BackupJob BackupJob::duplicate(const std::string& new_name) const {
   j.id = new_uuid();
   if (!new_name.empty()) j.name = new_name;
   j.cron_installed = false;
+  j.last_cron_result_unix = 0;
   j.last_run_unix = 0;
   j.last_status.clear();
   j.last_error.clear();
@@ -535,6 +537,33 @@ std::string build_db_dump_command(const BackupJob& job, const std::string& archi
   return ss.str();
 }
 
+std::string cron_result_remote_name(const BackupJob& job) {
+  return std::string(kBackupCronDirRel) + "/" + backup_job_short_id(job.id) + ".result";
+}
+
+std::optional<CronRunRecord> parse_cron_result(std::string_view text, std::string_view job_id) {
+  std::istringstream input{std::string(text)};
+  std::string marker, started, finished, code, size, archive, extra;
+  if (!std::getline(input, marker) || marker != "FATTY-CRON-1" ||
+      !std::getline(input, started) || !std::getline(input, finished) || !std::getline(input, code) ||
+      !std::getline(input, size) || !std::getline(input, archive) || std::getline(input, extra)) return {};
+  const auto number = [](const std::string& value, auto& out) {
+    auto parsed = std::from_chars(value.data(), value.data() + value.size(), out);
+    return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size();
+  };
+  CronRunRecord run;
+  if (!number(started, run.started) || !number(finished, run.finished) || !number(code, run.exit_code) ||
+      !number(size, run.bytes) || run.started <= 0 || run.finished < run.started ||
+      run.finished > 4102444800LL || run.exit_code < 0 || run.exit_code > 255 || run.bytes < 0) return {};
+  if (run.exit_code == 0) {
+    const auto slash = archive.find_last_of('/');
+    if (!path_is_absolute_posix(archive) || !is_backup_archive_name(archive.substr(slash + 1), job_id) ||
+        archive.find('\0') != std::string::npos) return {};
+    run.archive_path = std::move(archive);
+  }
+  return run;
+}
+
 std::string cron_script_remote_path(const BackupJob& job) {
   return std::string("~/") + kBackupCronDirRel + "/" + backup_job_short_id(job.id) + ".sh";
 }
@@ -554,33 +583,42 @@ std::string cron_entry_line(const BackupJob& job, int hour, int minute) {
 
 std::string build_cron_script(const BackupJob& job, const Server& source) {
   (void)source;
-  const auto archive = std::string("$DEST_DIR/") + "fatty-backup-" + backup_job_short_id(job.id) +
-                       "-$(date -u +%Y%m%d-%H%M%S)." + (job.kind == BackupKind::Files ? "tar.gz" : "sql.gz");
+  const auto filename = "fatty-backup-" + backup_job_short_id(job.id) +
+                        "-$(date -u +%Y%m%d-%H%M%S)." + (job.kind == BackupKind::Files ? "tar.gz" : "sql.gz");
   std::ostringstream ss;
-  ss << "#!/usr/bin/env bash\nset -euo pipefail\n";
+  ss << "#!/usr/bin/env bash\nset -euo pipefail\numask 077\n";
+  ss << "RESULT=\"$HOME\"/" << shlex_quote(cron_result_remote_name(job)) << "\n";
+  ss << "START=$(date +%s)\nARCHIVE=\nBYTES=0\n"
+     << "record_result() {\n"
+     << "  rc=$?\n  trap - EXIT\n  set +e\n"
+     << "  tmp=$(mktemp -- \"$RESULT.XXXXXX\") || exit \"$rc\"\n"
+     << "  if [ \"$rc\" -ne 0 ]; then ARCHIVE=; BYTES=0; fi\n"
+     << "  if printf 'FATTY-CRON-1\\n%s\\n%s\\n%s\\n%s\\n%s\\n' "
+        "\"$START\" \"$(date +%s)\" \"$rc\" \"$BYTES\" \"$ARCHIVE\" > \"$tmp\"; then\n"
+     << "    mv -f -- \"$tmp\" \"$RESULT\" || rm -f -- \"$tmp\"\n"
+     << "  else\n    rm -f -- \"$tmp\"\n  fi\n  exit \"$rc\"\n}\n"
+     << "trap record_result EXIT\n";
   ss << "DEST_DIR=" << shlex_quote(job.dest_path) << "\n";
   ss << "mkdir -p -- \"$DEST_DIR\"\n";
-  ss << "ARCHIVE=" << archive << "\n";
+  ss << "ARCHIVE=\"$DEST_DIR/" << filename << "\"\n";
   if (job.kind == BackupKind::Files) {
     ss << "tar -czf \"$ARCHIVE\"";
     for (const auto& ex : job.exclude_globs) ss << " --exclude=" << shlex_quote(ex);
-    for (const auto& p : job.paths) {
-      ss << " -C / " << shlex_quote(p.front() == '/' ? p.substr(1) : p);
+    for (const auto& path : job.paths) {
+      ss << " -C / " << shlex_quote(!path.empty() && path.front() == '/' ? path.substr(1) : path);
     }
     ss << "\n";
   } else {
-    // Reuse dump builder but replace archive path with $ARCHIVE via env is hard; inline simplified.
-    ss << build_db_dump_command(job, "__ARCHIVE__") << "\n";
+    auto dump = build_db_dump_command(job, "__FATTY_ARCHIVE_OUTPUT__");
+    const std::string marker = "__FATTY_ARCHIVE_OUTPUT__";
+    for (std::size_t pos = 0; (pos = dump.find(marker, pos)) != std::string::npos; ) {
+      dump.replace(pos, marker.size(), "\"$ARCHIVE\"");
+      pos += std::string_view("\"$ARCHIVE\"").size();
+    }
+    ss << dump << "\n";
   }
-  ss << "echo \"ok $ARCHIVE\"\n";
-  auto body = ss.str();
-  const auto needle = std::string("__ARCHIVE__");
-  for (;;) {
-    auto pos = body.find(needle);
-    if (pos == std::string::npos) break;
-    body.replace(pos, needle.size(), "$ARCHIVE");
-  }
-  return body;
+  ss << "BYTES=$(stat -c %s -- \"$ARCHIVE\")\n";
+  return ss.str();
 }
 
 }  // namespace fatty

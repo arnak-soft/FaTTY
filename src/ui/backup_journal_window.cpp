@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <thread>
 
 namespace fatty {
 
@@ -93,7 +94,12 @@ BackupJournalWindow::BackupJournalWindow(wxWindow* parent, std::shared_ptr<Backu
   auto* split = new wxBoxSizer(wxVERTICAL);
   split->Add(list_card, 1, wxEXPAND);
   split->Add(detail_card, 1, wxEXPAND | wxTOP, 8);
-  split->Add(archive_action_, 0, wxALIGN_RIGHT | wxTOP, 8);
+  verify_archive_ = make_button(panel, L"Проверить архив", BtnIcon::Check);
+  verify_archive_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { verify_local_archive(); });
+  auto* actions = new wxBoxSizer(wxHORIZONTAL);
+  actions->Add(verify_archive_, 0, wxRIGHT, 8);
+  actions->Add(archive_action_);
+  split->Add(actions, 0, wxALIGN_RIGHT | wxTOP, 8);
   auto* root = new wxBoxSizer(wxVERTICAL);
   root->Add(top, 0, wxEXPAND | wxALL, 8);
   root->Add(split, 1, wxEXPAND | wxALL, 8);
@@ -174,7 +180,44 @@ void BackupJournalWindow::update_details() {
   archive_action_->SetLabel(!entry || entry->archive_path.empty() ? L"Путь к архиву" :
                             entry->archive_local ? L"Открыть папку" : L"Скопировать путь");
   archive_action_->Enable(entry && !entry->archive_path.empty());
+  verify_archive_->Enable(entry && entry->archive_local && !entry->archive_path.empty());
   Layout();
+}
+
+void BackupJournalWindow::verify_local_archive() {
+  const auto* entry = selected();
+  if (!entry || !entry->archive_local || entry->archive_path.empty()) return;
+  const auto path = std::filesystem::path(wxString::FromUTF8(entry->archive_path).ToStdWstring());
+  const auto id = entry->id;
+  const auto expected = entry->archive_bytes;
+  auto alive = alive_;
+  verify_archive_->Disable();
+  detail_->AppendText(L"\n\nПроверяю наличие и размер архива…");
+  std::thread([this, alive, path, id, expected] {
+    std::error_code ec;
+    const bool present = std::filesystem::is_regular_file(path, ec);
+    const auto bytes = present ? std::filesystem::file_size(path, ec) : 0;
+    wxString message;
+    if (ec && ec != std::errc::no_such_file_or_directory) {
+      message = L"Не удалось проверить архив: " + wxString::FromUTF8(ec.message());
+    } else if (!present) {
+      message = L"Архив не найден.";
+    } else if (bytes != static_cast<std::uintmax_t>(expected)) {
+      message = wxString::Format(L"Размер отличается: %llu байт на диске, %lld байт в журнале.",
+                                 static_cast<unsigned long long>(bytes), static_cast<long long>(expected));
+    } else {
+      message = wxString::Format(L"Архив найден. Размер совпадает: %llu байт.",
+                                 static_cast<unsigned long long>(bytes));
+    }
+    if (!alive->load()) return;
+    wxTheApp->CallAfter([this, alive, id, message] {
+      if (!alive->load()) return;
+      const auto* entry = selected();
+      if (!entry || entry->id != id) return;
+      update_details();
+      detail_->AppendText(L"\n\n" + message);
+    });
+  }).detach();
 }
 
 void BackupJournalWindow::delete_selected() {

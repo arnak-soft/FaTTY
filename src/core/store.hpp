@@ -160,6 +160,7 @@ struct BackupJob {
   BackupScheduleMode schedule_mode = BackupScheduleMode::Client;
   int interval_sec = 86400;
   bool cron_installed = false;
+  double last_cron_result_unix = 0;
 
   std::int64_t max_total_bytes = 120LL * 1024 * 1024 * 1024;
   int overflow_at_pct = 80;
@@ -197,6 +198,7 @@ struct AppSettings {
   bool ok_run_100_seen = false;
   /// История разовой команды: отдельно на каждую вкладку групп (иначе только на VPS).
   bool quick_history_per_group = false;
+  bool sort_servers_by_usage = false;
   /// Ключ: id VPS или `idVPS\\x1fidГруппы`; значения — от старых к новым.
   std::map<std::string, std::vector<std::string>> quick_history;
   bool check_updates_on_start = true;

@@ -59,6 +59,7 @@ class RunController {
     std::function<void(const std::string&, const wxColour*)> append_output;
     std::function<void(bool)> set_busy;
     std::function<void()> queue_changed;
+    std::function<bool(const std::string&, std::size_t)> confirm_duplicate;
     std::function<void()> update_cwd_label;
     std::function<void(const std::string&)> set_status;
     std::function<void(const JournalEntry&, bool finished)> output_context;
@@ -74,7 +75,7 @@ class RunController {
 
   explicit RunController(Host host);
 
-  void run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
+  bool run_command(const Server& server, const std::string& command, int timeout, bool login_shell,
                    const std::string& title, const std::string& command_id, const std::string& kind,
                    std::function<void(int code, std::string status)> on_done, std::string working_dir,
                    bool cd_before_run, std::string_view remote_shell);
@@ -97,7 +98,7 @@ class RunController {
   bool queue_paused_ = false;
   std::uint64_t next_job_id_ = 1;
   bool is_occupied() const;
-  void enqueue_job(QueuedJob job, const std::string& label);
+  bool enqueue_job(QueuedJob job, const std::string& label);
   void start_ssh_run(Server server, std::string command, int timeout, bool login_shell, std::string title,
                      std::string command_id, std::string kind,
                      std::function<void(int code, std::string status)> on_done, std::string working_dir,

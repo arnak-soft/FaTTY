@@ -47,6 +47,17 @@ void test_backup() {
     if (entry.path().extension() == ".json") ++count;
   }
   expect(count == 5, "prune keeps 5");
+  atomic_write_text(dest / "import.json", "{}");
+  atomic_write_text(dest / "config-import.json", "{}");
+  auto backups = list_config_backups(dest);
+  expect(backups.size() == 5 && backups.front() == r.path, "restore lists the newest recognized backups only");
+  for (int i = 0; i < 12; ++i) {
+    r = maybe_backup_config(src, dest, st, 2'000'007, {0, 5});
+  }
+  backups = list_config_backups(dest);
+  expect(r.made && backups.size() == 5 && backups.front() == r.path &&
+             r.path.stem().string().ends_with("-13"),
+         "rotation keeps the latest backup including double-digit copies made in the same second");
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);

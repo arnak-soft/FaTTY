@@ -36,7 +36,7 @@ class FilesWindow : public wxPanel {
   void download_selected();
   void open_selected_for_edit();
   void save_edited_file(FileEditorDialog& editor, const std::string& name, std::string bytes,
-                        long long expected_mtime, bool force);
+                        long long expected_mtime, long long expected_size);
   void upload();
   void upload_file(const std::filesystem::path& local, const std::string& name, bool replace);
   void update_progress(long long sent, long long total);
