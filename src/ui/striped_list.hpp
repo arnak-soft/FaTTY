@@ -43,6 +43,7 @@ class StripedListCtrl : public wxPanel {
   void set_empty_hint(const wxString& hint);
 
   void SetItemState(long row, long state, long mask);
+  void focus_row(long row);
   long GetNextItem(long start, int geometry, int state) const;
 
  private:

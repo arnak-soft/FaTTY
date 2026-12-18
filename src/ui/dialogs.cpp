@@ -25,6 +25,7 @@
 #include <wx/filename.h>
 #include <wx/stdpaths.h>
 #include <wx/textdlg.h>
+#include <wx/weakref.h>
 
 #ifdef __WXMSW__
 #ifndef WIN32_LEAN_AND_MEAN
@@ -2538,6 +2539,13 @@ bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& messag
       auto* body = new wxPanel(this);
       auto* msg = new wxStaticText(body, wxID_ANY, message);
       msg->Wrap(FromDIP(420));
+      wxTextCtrl* preview = nullptr;
+      if (!details.empty()) {
+        preview = new wxTextCtrl(body, wxID_ANY, details, wxDefaultPosition, FromDIP(wxSize(460, 180)),
+                                 wxTE_MULTILINE | wxTE_READONLY | wxHSCROLL);
+        preview->SetName(L"Подробности");
+        style_text(preview, true);
+      }
       auto* accept = accept_default ? accent_button(body, accept_label, accept_icon)
                                     : make_button(body, accept_label, accept_icon);
       auto* cancel = make_button(body, L"Отмена", BtnIcon::Cancel, wxID_CANCEL);
@@ -2549,12 +2557,7 @@ bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& messag
       btns->Add(cancel);
       auto* root = new wxBoxSizer(wxVERTICAL);
       root->Add(msg, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
-      if (!details.empty()) {
-        auto* preview = new wxTextCtrl(body, wxID_ANY, details, wxDefaultPosition, FromDIP(wxSize(460, 180)),
-                                       wxTE_MULTILINE | wxTE_READONLY | wxHSCROLL);
-        style_text(preview, true);
-        root->Add(preview, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
-      }
+      if (preview) root->Add(preview, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
       root->Add(btns, 0, wxEXPAND | wxALL, 16);
       body->SetSizer(root);
       auto* outer = new wxBoxSizer(wxVERTICAL);
@@ -2564,11 +2567,16 @@ bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& messag
       outer->SetSizeHints(this);
       if (parent) CentreOnParent();
       if (!accept_default) cancel->SetFocus();
+      else accept->SetFocus();
       accept->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
     }
   };
+  wxWeakRef<wxWindow> focus(wxWindow::FindFocus());
   Dlg dlg(parent, title, message, accept_label, accept_default, accept_icon, details);
-  return dlg.ShowModal() == wxID_OK;
+  const bool accepted = dlg.ShowModal() == wxID_OK;
+  if (parent && focus && focus->IsEnabled() && focus->IsShownOnScreen() &&
+      wxGetTopLevelParent(focus.get()) == wxGetTopLevelParent(parent)) focus->SetFocus();
+  return accepted;
 }
 
 MissingTool ask_missing_tool(wxWindow* parent, const wxString& app_name) {

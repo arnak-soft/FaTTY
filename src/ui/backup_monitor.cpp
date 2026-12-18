@@ -12,6 +12,12 @@
 
 namespace fatty {
 
+namespace {
+bool uses_busy_server(const BackupJob& job, const std::string& server_id) {
+  return !server_id.empty() && (job.source_server_id == server_id || job.dest_server_id == server_id);
+}
+}  // namespace
+
 BackupMonitor::BackupMonitor(Deps deps) : deps_(std::move(deps)) {
   Bind(wxEVT_TIMER, &BackupMonitor::on_timer, this);
   timer_.SetOwner(this);
@@ -49,6 +55,19 @@ std::string BackupMonitor::running_job_id() const {
   return running_job_id_;
 }
 
+BackupMonitor::JobActivity BackupMonitor::activity(const BackupJob& job, double now) const {
+  const std::lock_guard lock(mutex_);
+  if (running_job_id_ == job.id) return JobActivity::Running;
+  const bool requested = force_job_id_ == job.id;
+  if (!requested && !backup_job_is_due(job, now)) return JobActivity::Scheduled;
+  if (maintenance_) return JobActivity::WaitingForMaintenance;
+  if (!running_job_id_.empty()) return JobActivity::WaitingForBackup;
+  if (!requested && deps_.busy_server_id && uses_busy_server(job, deps_.busy_server_id())) {
+    return JobActivity::WaitingForServer;
+  }
+  return JobActivity::Ready;
+}
+
 void BackupMonitor::on_timer(wxTimerEvent&) { tick(); }
 
 void BackupMonitor::tick() {
@@ -69,7 +88,7 @@ void BackupMonitor::tick() {
   const auto busy = deps_.busy_server_id ? deps_.busy_server_id() : std::string{};
   for (const auto& job : cfg.backup_jobs) {
     if (!backup_job_is_due(job, now)) continue;
-    if (!busy.empty() && (job.source_server_id == busy || job.dest_server_id == busy)) continue;
+    if (uses_busy_server(job, busy)) continue;
     start_job(job.id, false);
     return;
   }
@@ -177,6 +196,7 @@ void BackupMonitor::start_job(const std::string& job_id, bool manual) {
           saved->last_success_unix = saved->last_run_unix;
           saved->last_archive_name = job->last_archive_name;
           saved->last_archive_bytes = job->last_archive_bytes;
+          saved->last_success_duration_sec = entry.duration_sec;
         }
       }
       if (journal && entry.status != "skipped") journal->append(std::move(entry));

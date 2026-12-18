@@ -719,6 +719,12 @@ void StripedListCtrl::SetItemState(long row, long state, long mask) {
   }
 }
 
+void StripedListCtrl::focus_row(long row) {
+  if (row < 0 || row >= GetItemCount()) return;
+  if (!body_->IsRowVisible(static_cast<std::size_t>(row))) body_->ScrollToRow(static_cast<std::size_t>(row));
+  body_->SetFocus();
+}
+
 long StripedListCtrl::GetNextItem(long start, int, int state) const {
   const long from = start < 0 ? 0 : start + 1;
   for (long i = from; i < GetItemCount(); ++i) {

@@ -34,7 +34,7 @@ class FilesWindow : public wxPanel {
   void render_files();
   void go_up();
   void enter_folder(const std::string& path);
-  void show_bookmarks();
+  void show_bookmarks(wxWindow* anchor);
   void save_bookmarks(std::vector<std::string> paths);
   void rename_entry(const RemoteEntry& entry, const wxString& proposed);
   void download_selected();
@@ -47,13 +47,14 @@ class FilesWindow : public wxPanel {
   void begin_transfer(const wxString& direction, const std::string& name);
   void show_error(const std::string& error, bool disconnected);
   void update_connection_controls();
-  void show_list_context_menu(long row);
+  void show_list_context_menu(long row, const wxPoint& screen = wxDefaultPosition);
   void set_busy(bool busy);
   RemoteEntry* selected_file_entry();
   Server server_;
   Config* config_;
   std::function<bool()> persist_;
   std::string start_path_;
+  std::string last_listed_path_;
   std::shared_ptr<SFTPSession> session_ = std::make_shared<SFTPSession>();
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   std::vector<RemoteEntry> entries_;
@@ -64,6 +65,8 @@ class FilesWindow : public wxPanel {
   wxStaticText* connection_{};
   RoundButton* reconnect_{};
   bool connected_ = false;
+  int sort_column_ = 0;
+  bool sort_ascending_ = true;
   wxString transfer_caption_;
   RoundButton* stop_btn_{};
   std::vector<wxWindow*> busy_disable_;

@@ -116,6 +116,7 @@ class AppFrame : public wxFrame {
   bool shell_takes_automation(const std::string& server_id = {}) const;
   void settle_shell_after_run();
   void show_journal(const std::string& entry_id = {});
+  bool reveal_journal_command(const JournalEntry& entry);
   void refresh_output_context(bool shell);
   void show_help(const std::string& tab = {});
   void check_updates_interactive();
@@ -204,6 +205,7 @@ class AppFrame : public wxFrame {
   wxPanel* files_host_{};
   wxBoxSizer* files_host_sz_{};
   RoundedNotebook* groups_nb_{};
+  RoundedNotebook* command_sections_{};
   StripedListCtrl* commands_{};
   StripedListCtrl* bundles_{};
   std::vector<std::string> group_tab_ids_;

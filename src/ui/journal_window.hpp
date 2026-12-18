@@ -18,7 +18,8 @@ class JournalWindow : public wxFrame {
  public:
   JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
                 std::function<void(const JournalEntry&)> on_rerun, AppSettings* settings = nullptr,
-                std::function<void()> persist = {});
+                std::function<bool()> persist = {},
+                std::function<bool(const JournalEntry&)> reveal = {});
   ~JournalWindow() override;
   void focus_entry(const std::string& id);
 
@@ -29,10 +30,17 @@ class JournalWindow : public wxFrame {
   void delete_selected();
   void export_entries();
   void update_selection();
+  void show_presets(wxWindow* anchor);
+  void apply_preset(const JournalFilterPreset& preset);
+  void save_presets(std::vector<JournalFilterPreset> presets);
+  void show_command();
   std::vector<long> selected_rows() const;
   std::shared_ptr<Journal> journal_;
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   std::function<void(const JournalEntry&)> on_rerun_;
+  AppSettings* settings_{};
+  std::function<bool()> persist_;
+  std::function<bool(const JournalEntry&)> reveal_;
   std::vector<JournalEntry> entries_;
   wxListCtrl* list_{};
   wxTextCtrl* detail_{};
@@ -48,6 +56,7 @@ class JournalWindow : public wxFrame {
   wxWindow* copy_{};
   wxWindow* delete_{};
   wxWindow* save_{};
+  wxWindow* reveal_button_{};
   std::vector<std::string> server_keys_;
   int listener_id_ = 0;
 };

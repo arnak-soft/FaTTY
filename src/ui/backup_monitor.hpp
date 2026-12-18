@@ -17,6 +17,7 @@ namespace fatty {
 
 class BackupMonitor : public wxEvtHandler {
  public:
+  enum class JobActivity { Scheduled, Ready, Running, WaitingForBackup, WaitingForServer, WaitingForMaintenance };
   struct Deps {
     std::function<Config&()> config;
     std::function<std::string()> busy_server_id;
@@ -38,6 +39,7 @@ class BackupMonitor : public wxEvtHandler {
   void run_now(const std::string& job_id);
   bool worker_busy() const { return running_->load(); }
   std::string running_job_id() const;
+  JobActivity activity(const BackupJob& job, double now) const;
 
  private:
   void on_timer(wxTimerEvent&);

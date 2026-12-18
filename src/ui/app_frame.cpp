@@ -371,6 +371,10 @@ AppFrame::AppFrame(Config config, SessionVault vault)
       return;
     }
     if (e.GetKeyCode() == WXK_F2) {
+      if (workspace_mode_ != WorkspaceMode::Commands) {
+        e.Skip();
+        return;
+      }
       if (auto* c = selected_command()) {
         CommandDialog dlg(this, *c, config_, wxString::FromUTF8("Команда: " + c->name));
         dlg.setup_layout(&config_.settings, "command", true, [this] { persist(); });
@@ -571,7 +575,7 @@ void AppFrame::build_ui() {
   files_host_->SetSizer(files_host_sz_);
   files_host_->Hide();
 
-  auto* right_nb = new RoundedNotebook(commands_workspace_);
+  auto* right_nb = command_sections_ = new RoundedNotebook(commands_workspace_);
 
   auto* groups_page = new wxPanel(right_nb);
   groups_page->SetName(L"card-page");
@@ -1240,7 +1244,8 @@ void AppFrame::show_journal(const std::string& entry_id) {
                   e.kind, {}, directory, command.cd_before_run, use_current ? effective_remote_shell(target, command)
                                                                             : (command.remote_shell.empty()
                                                                                    ? target.remote_shell : command.remote_shell));
-    }, &config_.settings, [this] { persist(); });
+    }, &config_.settings, [this] { return persist(); },
+       [this](const JournalEntry& entry) { return reveal_journal_command(entry); });
     journal_window_->Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& ev) {
       journal_window_ = nullptr;
       ev.Skip();
@@ -1249,6 +1254,44 @@ void AppFrame::show_journal(const std::string& entry_id) {
   journal_window_->Show();
   journal_window_->Raise();
   journal_window_->focus_entry(entry_id);
+}
+
+bool AppFrame::reveal_journal_command(const JournalEntry& entry) {
+  const auto* command = config_.command_by_id(entry.command_id);
+  if (!command || (!entry.server_id.empty() && command->server_id != entry.server_id)) return false;
+  const auto* server = config_.server_by_id(command->server_id);
+  if (!server) return false;
+  const auto id = command->id;
+  const auto server_id = server->id;
+  const bool switch_mode = workspace_mode_ != WorkspaceMode::Commands;
+  if (switch_mode) set_workspace_mode(WorkspaceMode::Commands, false);
+  show_archived_servers_ = server->archived;
+  server_archive_cb_->SetValue(show_archived_servers_);
+  servers_section_->SetLabel(show_archived_servers_ ? L"Архив VPS" : L"VPS-серверы");
+  server_search_->ChangeValue(L"");
+  server_filter_.clear();
+  command_search_->ChangeValue(L"");
+  config_.settings.last_group_by_server[server_id] = command->group_id;
+  config_.settings.last_command_id = id;
+  config_.settings.last_server_id = server_id;
+  refresh_servers(server_id);
+  command_sections_->SetSelection(0);
+  const auto item = std::find(visible_command_ids_.begin(), visible_command_ids_.end(), id);
+  if (item == visible_command_ids_.end()) return false;
+  const auto row = static_cast<long>(std::distance(visible_command_ids_.begin(), item));
+  commands_->SetItemState(row, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
+  update_command_details();
+  if (switch_mode) {
+    config_.settings.workspace_mode = workspace_mode_key(WorkspaceMode::Commands);
+    if (!restoring_) persist();
+  }
+  CallAfter([this, id, alive = alive_] {
+    if (!alive->load()) return;
+    Raise();
+    const auto item = std::find(visible_command_ids_.begin(), visible_command_ids_.end(), id);
+    if (item != visible_command_ids_.end()) commands_->focus_row(static_cast<long>(item - visible_command_ids_.begin()));
+  });
+  return true;
 }
 
 void AppFrame::init_backup_monitor() {

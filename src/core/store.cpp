@@ -933,6 +933,10 @@ Config load_config_from(const std::filesystem::path& path) {
     j.last_error = raw.value("last_error", "");
     j.last_archive_name = raw.value("last_archive_name", "");
     const bool latest_succeeded = j.last_status == "ok" || j.last_status == "warned";
+    if (const auto it = raw.find("last_success_duration_sec"); it != raw.end() && it->is_number()) {
+      const auto seconds = it->get<double>();
+      if (seconds >= 0) j.last_success_duration_sec = seconds;
+    }
     j.last_success_unix = std::max(0.0, raw.value("last_success_unix",
         latest_succeeded && !j.last_archive_name.empty() ? j.last_run_unix : 0.0));
     clamp_backup_job(j);
@@ -1046,6 +1050,21 @@ Config load_config_from(const std::filesystem::path& path) {
     st.workspace_mode = "commands";
   }
   st.backup_show_all_servers = settings_raw.value("backup_show_all_servers", false);
+  if (const auto items = settings_raw.find("journal_filter_presets");
+      items != settings_raw.end() && items->is_array()) {
+    for (const auto& item : *items) {
+      if (!item.is_object()) continue;
+      const auto str = [&](const char* key) {
+        const auto value = item.find(key);
+        return value != item.end() && value->is_string() ? value->get<std::string>() : std::string{};
+      };
+      auto name = trim(str("name"));
+      if (name.empty()) continue;
+      st.journal_filter_presets.push_back({std::move(name), str("server_key"), str("server_label"), str("query"),
+          json_int(item, "result", 0, 0, 3), json_int(item, "period", 0, 0, 3), str("from_date"),
+          str("through_date")});
+    }
+  }
   if (settings_raw.contains("todos") && settings_raw["todos"].is_array()) {
     for (const auto& item : settings_raw["todos"]) {
       if (!item.is_object()) continue;
@@ -1278,6 +1297,7 @@ json config_payload(const Config& config, const SessionVault* vault, bool saving
         {"last_archive_bytes", j.last_archive_bytes},
     };
     if (j.cron_utc_offset_minutes) item["cron_utc_offset_minutes"] = *j.cron_utc_offset_minutes;
+    if (j.last_success_duration_sec) item["last_success_duration_sec"] = *j.last_success_duration_sec;
     if (vault) {
       item["db_password_vault"] =
           j.db_password.empty() ? j.db_password_blob : vault->encrypt_secret(j.db_password);
@@ -1290,6 +1310,12 @@ json config_payload(const Config& config, const SessionVault* vault, bool saving
   json todos_json = json::array();
   for (const auto& t : config.settings.todos) {
     todos_json.push_back({{"id", t.id}, {"text", t.text}, {"done", t.done}});
+  }
+  json filter_presets = json::array();
+  for (const auto& preset : config.settings.journal_filter_presets) {
+    filter_presets.push_back({{"name", preset.name}, {"server_key", preset.server_key},
+        {"server_label", preset.server_label}, {"query", preset.query}, {"result", preset.result},
+        {"period", preset.period}, {"from_date", preset.from_date}, {"through_date", preset.through_date}});
   }
   json settings = {
       {"confirm_before_run", config.settings.confirm_before_run},
@@ -1312,6 +1338,7 @@ json config_payload(const Config& config, const SessionVault* vault, bool saving
       {"extra_programs", extra_programs_json(config.settings.extra_programs)},
       {"default_command_timeout", config.settings.default_command_timeout},
       {"journal_max_entries", config.settings.journal_max_entries},
+      {"journal_filter_presets", std::move(filter_presets)},
       {"clear_output_before_run", config.settings.clear_output_before_run},
       {"quick_history_per_group", config.settings.quick_history_per_group},
       {"sort_servers_by_usage", config.settings.sort_servers_by_usage},
@@ -1426,7 +1453,8 @@ std::string describe_profile_changes(const Config& current, const Config& restor
   for (auto* profile : {&before, &after}) {
     for (auto& job : (*profile)["backup_jobs"]) {
       for (const auto* key : {"last_run_unix", "last_status", "last_error", "last_success_unix", "last_archive_name",
-                              "last_archive_bytes", "last_cron_result_unix", "cron_utc_offset_minutes"}) job.erase(key);
+                              "last_archive_bytes", "last_success_duration_sec", "last_cron_result_unix",
+                              "cron_utc_offset_minutes"}) job.erase(key);
     }
   }
   std::string changes;
@@ -1443,6 +1471,7 @@ std::string describe_profile_changes(const Config& current, const Config& restor
       {"putty_path", "Путь к PuTTY"}, {"winscp_path", "Путь к WinSCP"}, {"ssh_path", "Путь к SSH"},
       {"extra_programs", "Внешние программы"}, {"default_command_timeout", "Таймаут команд"},
       {"journal_max_entries", "Размер журнала"}, {"clear_output_before_run", "Очистка вывода перед запуском"},
+      {"journal_filter_presets", "Сохранённые фильтры журнала"},
       {"quick_history_per_group", "Раздельная история по группам"}, {"quick_history", "История быстрых команд"},
       {"sort_servers_by_usage", "Автоматический порядок VPS"}, {"automation_to_shell_when_connected", "Вывод команд в Shell"},
       {"shell_follow_command_cwd", "Переход Shell в каталог команды"}, {"advance_command_after_run", "Переход к следующей команде"},

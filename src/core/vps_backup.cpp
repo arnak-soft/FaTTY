@@ -67,6 +67,7 @@ BackupJob BackupJob::duplicate(const std::string& new_name) const {
   j.cron_utc_offset_minutes.reset();
   j.last_cron_result_unix = 0;
   j.last_run_unix = 0;
+  j.last_success_duration_sec.reset();
   j.last_status.clear();
   j.last_error.clear();
   j.last_success_unix = 0;

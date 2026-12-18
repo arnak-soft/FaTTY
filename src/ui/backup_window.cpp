@@ -1,6 +1,7 @@
 #include "ui/backup_window.hpp"
 
 #include "core/health.hpp"
+#include "core/journal.hpp"
 #include "core/util.hpp"
 #include "core/vps_backup.hpp"
 #include "core/vps_backup_engine.hpp"
@@ -526,14 +527,15 @@ BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* moni
   list_->AppendColumn(L"Тип", wxLIST_FORMAT_LEFT, FromDIP(90));
   list_->AppendColumn(L"Куда", wxLIST_FORMAT_LEFT, FromDIP(110));
   list_->AppendColumn(L"Расписание", wxLIST_FORMAT_LEFT, FromDIP(145));
-  list_->AppendColumn(L"Последняя успешная копия", wxLIST_FORMAT_LEFT, FromDIP(185));
+  list_->AppendColumn(L"Последняя копия", wxLIST_FORMAT_LEFT, FromDIP(140));
+  list_->AppendColumn(L"Размер · длительность", wxLIST_FORMAT_LEFT, FromDIP(155));
   list_->AppendColumn(L"Последний результат FaTTY", wxLIST_FORMAT_LEFT, FromDIP(180));
   root->Add(list_, 1, wxEXPAND | wxLEFT | wxRIGHT, 8);
   next_run_ = new wxStaticText(this, wxID_ANY, L"");
   root->Add(next_run_, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, 8);
   next_run_timer_.SetOwner(this);
   Bind(wxEVT_TIMER, [this](wxTimerEvent&) { if (IsShownOnScreen()) update_next_run(); }, next_run_timer_.GetId());
-  next_run_timer_.Start(30000);
+  next_run_timer_.Start(1000);
 
   auto* buttons = new wxBoxSizer(wxHORIZONTAL);
   auto* add = make_button(this, L"Добавить", BtnIcon::Plus);
@@ -662,19 +664,46 @@ void BackupWindow::rebuild_list() {
         j.enabled ? L"По расписанию FaTTY" : L"Выключено";
     list_->SetItem(row, 4, schedule);
     const auto when = format_unix_local(j.last_success_unix);
-    list_->SetItem(row, 5, when.empty() ? wxString(j.last_archive_name.empty() ? L"Нет записей" : L"Дата неизвестна")
-                                     : wxString::FromUTF8(when) + L" · " + wxString::FromUTF8(j.last_archive_name));
+    auto latest = when.empty() ? wxString(j.last_archive_name.empty() ? L"Нет записей" : L"Дата неизвестна")
+                               : wxString::FromUTF8(when);
+    if (!j.last_archive_name.empty()) latest += L" · " + wxString::FromUTF8(j.last_archive_name);
+    list_->SetItem(row, 5, latest);
+    const auto [bytes, duration] = last_archive_stats(j);
+    list_->SetItem(row, 6, bytes <= 0 && !duration ? wxString(L"—") :
+        (bytes > 0 ? wxString::FromUTF8(format_size(bytes)) : wxString(L"—")) + L" · " +
+        (duration ? wxString::FromUTF8(format_duration(*duration)) : wxString(L"—")));
     BackupJournalEntry history;
     history.status = j.last_status;
     const auto result = j.last_status.empty() ? wxString(L"Нет результата") :
                                                wxString::FromUTF8(history.status_display());
-    list_->SetItem(row, 6, result);
+    list_->SetItem(row, 7, result);
     row_job_ids_.push_back(j.id);
     if (j.id == selected_id) selected_row = row;
     ++row;
   }
-  if (selected_row >= 0) list_->SetItemState(selected_row, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
+  if (selected_row >= 0) {
+    list_->SetItemState(selected_row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
+                        wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+    if (list_->HasFocus()) list_->EnsureVisible(selected_row);
+  }
   update_action_buttons();
+}
+
+std::pair<std::int64_t, std::optional<double>> BackupWindow::last_archive_stats(const BackupJob& job) {
+  if (!job.last_success_duration_sec && !job.last_archive_name.empty() && journal_) {
+    if (!legacy_stats_loaded_) {
+      legacy_stats_loaded_ = true;
+      for (const auto& entry : journal_->load()) {
+        if ((entry.status != "ok" && entry.status != "warned") || entry.archive_name.empty()) continue;
+        legacy_archive_stats_.try_emplace({entry.job_id, entry.archive_name}, entry.archive_bytes, entry.duration_sec);
+      }
+    }
+    const auto item = legacy_archive_stats_.find({job.id, job.last_archive_name});
+    if (item != legacy_archive_stats_.end()) {
+      return {job.last_archive_bytes > 0 ? job.last_archive_bytes : item->second.first, item->second.second};
+    }
+  }
+  return {job.last_archive_bytes, job.last_success_duration_sec};
 }
 
 BackupJob* BackupWindow::selected_job() {
@@ -771,6 +800,7 @@ void BackupWindow::run_selected() {
   if (!when.empty()) log_->AppendText(L" · " + wxString::FromUTF8(when));
   log_->AppendText(L" —\n");
   monitor_->run_now(job->id);
+  update_next_run();
 }
 
 void BackupWindow::open_journal() {
@@ -831,8 +861,16 @@ void BackupWindow::update_next_run() {
   wxString label;
   if (job) {
     const auto now = unix_now();
-    if (monitor_ && monitor_->running_job_id() == job->id) {
+    using Activity = BackupMonitor::JobActivity;
+    const auto activity = monitor_ ? monitor_->activity(*job, now) : Activity::Scheduled;
+    if (activity == Activity::Running) {
       label = L"Задание выполняется";
+    } else if (activity == Activity::WaitingForBackup) {
+      label = L"Ожидает: выполняется другое задание резервного копирования";
+    } else if (activity == Activity::WaitingForServer) {
+      label = L"Ожидает: один из VPS занят выполнением команды";
+    } else if (activity == Activity::WaitingForMaintenance) {
+      label = L"Ожидает: выполняется операция с cron";
     } else if (job->cron_installed) {
       const auto next = backup_next_cron_run(*job, now);
       if (next > 0) {
@@ -910,6 +948,7 @@ void BackupWindow::apply_cron_result(const std::string& id, const CronRunRecord&
     job->last_success_unix = when;
     job->last_archive_name = entry.archive_name;
     job->last_archive_bytes = entry.archive_bytes;
+    job->last_success_duration_sec = entry.duration_sec;
   }
   if (persist_) persist_();
   rebuild_list();

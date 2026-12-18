@@ -14,8 +14,11 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace fatty {
+
+class ThemedCheckBox;
 
 /// Панель состояния VPS (встраивается в главное окно).
 class HealthWindow : public wxPanel {
@@ -32,6 +35,7 @@ class HealthWindow : public wxPanel {
   void rebuild_cards();
   void show_detail();
   std::string selected_id() const;
+  std::vector<std::string> visible_servers() const;
 
   HealthMonitor* monitor_ = nullptr;
   Config* config_ = nullptr;
@@ -40,6 +44,8 @@ class HealthWindow : public wxPanel {
   std::function<void()> on_refresh_all_;
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   std::string selected_id_;
+  std::vector<std::string> visible_ids_;
+  ThemedCheckBox* problems_only_{};
   wxScrolledWindow* list_{};
   wxBoxSizer* list_sz_{};
   wxScrolledWindow* detail_{};

@@ -14,6 +14,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <map>
 #include <optional>
 #include <utility>
 #include <string>
@@ -53,6 +54,7 @@ class BackupWindow : public wxPanel {
   void update_next_run();
   void apply_cron_result(const std::string& id, const CronRunRecord& run);
   BackupJob* selected_job();
+  std::pair<std::int64_t, std::optional<double>> last_archive_stats(const BackupJob& job);
   std::string default_source_server_id() const;
 
   Config* config_ = nullptr;
@@ -62,6 +64,8 @@ class BackupWindow : public wxPanel {
   std::function<void()> persist_;
   std::string preferred_server_id_;
   std::vector<std::string> row_job_ids_;
+  std::map<std::pair<std::string, std::string>, std::pair<std::int64_t, double>> legacy_archive_stats_;
+  bool legacy_stats_loaded_ = false;
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   wxListCtrl* list_{};
   wxTextCtrl* log_{};

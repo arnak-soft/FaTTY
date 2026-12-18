@@ -18,6 +18,8 @@
 #include <wx/sizer.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
+#include <wx/textdlg.h>
+#include <wx/choicdlg.h>
 #include <algorithm>
 #include <unordered_set>
 
@@ -32,14 +34,14 @@ enum Period { AllTime, Today, RecentWeek, Custom };
 
 JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
                              std::function<void(const JournalEntry&)> on_rerun, AppSettings* settings,
-                             std::function<void()> persist)
+                             std::function<bool()> persist, std::function<bool(const JournalEntry&)> reveal)
     : wxFrame(parent, wxID_ANY, L"Журнал команд", wxDefaultPosition, wxDefaultSize),
       journal_(std::move(journal)),
-      on_rerun_(std::move(on_rerun)) {
+      on_rerun_(std::move(on_rerun)), settings_(settings), persist_(std::move(persist)), reveal_(std::move(reveal)) {
   set_icon(this);
   const bool had_geometry = settings && settings->dialog_geometry.count("journal");
   SetSize(FromDIP(wxSize(960, 580)));
-  setup_frame_geometry(this, settings, "journal", true, std::move(persist));
+  setup_frame_geometry(this, settings, "journal", true, [this] { if (persist_) persist_(); });
   if (!had_geometry) CentreOnParent();
   auto* panel = new wxPanel(this);
   filter_ = new wxTextCtrl(panel, wxID_ANY);
@@ -51,12 +53,22 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   const wxArrayString periods{L"За всё время", L"Сегодня", L"Последние 7 дней", L"Выбрать даты…"};
   period_ = new wxChoice(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize, periods);
   period_->SetSelection(AllTime);
+  servers_filter_->SetName(L"VPS");
+  results_filter_->SetName(L"Результат");
+  period_->SetName(L"Период");
+  auto* presets = make_button(panel, L"Наборы фильтров", BtnIcon::List);
+  presets->Show(settings_ != nullptr);
   const auto today = wxDateTime::Today();
   from_ = new wxDatePickerCtrl(panel, wxID_ANY, today - wxDateSpan::Days(6));
   to_ = new wxDatePickerCtrl(panel, wxID_ANY, today);
+  from_->SetName(L"Начальная дата");
+  to_->SetName(L"Конечная дата");
+  filter_->SetName(L"Поиск в журнале");
+  filter_->MoveAfterInTabOrder(to_);
   period_hint_ = new wxStaticText(panel, wxID_ANY, L"Начальная дата позже конечной.");
   period_hint_->SetForegroundColour(Theme::err());
   auto* rerun = make_button(panel, L"Повтор", BtnIcon::Repeat);
+  reveal_button_ = make_button(panel, L"К команде", BtnIcon::None);
   auto* copy = make_button(panel, L"Копировать", BtnIcon::Copy);
   auto* save = make_button(panel, L"Экспорт…", BtnIcon::Save);
   auto* del = make_button(panel, L"Удалить", BtnIcon::Trash);
@@ -87,11 +99,12 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   top->Add(new wxStaticText(panel, wxID_ANY, L"Фильтр"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
   top->Add(filter_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
   filter_->SetMinSize(wxSize(-1, rerun->GetBestSize().GetHeight()));
-  top->Add(rerun, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
-  top->Add(copy, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
-  top->Add(save, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
-  top->Add(del, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
-  top->Add(clear, 0, wxALIGN_CENTER_VERTICAL);
+  auto* actions = new wxBoxSizer(wxHORIZONTAL);
+  for (auto* control : {static_cast<wxWindow*>(rerun), reveal_button_, copy_, save_, delete_}) {
+    actions->Add(control, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  }
+  actions->AddStretchSpacer();
+  actions->Add(clear, 0, wxALIGN_CENTER_VERTICAL);
   auto* split = new wxBoxSizer(wxVERTICAL);
   split->Add(list_card, 1, wxEXPAND);
   split->Add(detail_card, 1, wxEXPAND | wxTOP, 8);
@@ -99,7 +112,8 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   auto* facets = new wxBoxSizer(wxHORIZONTAL);
   facets->Add(servers_filter_, 1, wxRIGHT | wxALIGN_CENTER_VERTICAL, 8);
   facets->Add(results_filter_, 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, 8);
-  facets->Add(period_, 0, wxALIGN_CENTER_VERTICAL);
+  facets->Add(period_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  facets->Add(presets, 0, wxALIGN_CENTER_VERTICAL);
   root->Add(facets, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, 8);
   dates_ = new wxBoxSizer(wxHORIZONTAL);
   dates_->Add(new wxStaticText(panel, wxID_ANY, L"С"), 0, wxRIGHT | wxALIGN_CENTER_VERTICAL, 6);
@@ -109,6 +123,7 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   root->Add(dates_, 0, wxTOP | wxLEFT | wxRIGHT, 8);
   root->Add(period_hint_, 0, wxTOP | wxLEFT | wxRIGHT, 8);
   root->Add(top, 0, wxEXPAND | wxALL, 8);
+  root->Add(actions, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
   root->Add(split, 1, wxEXPAND | wxALL, 8);
   panel->SetSizer(root);
   auto* outer = new wxBoxSizer(wxVERTICAL);
@@ -116,6 +131,8 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
   SetSizer(outer);
   apply_dark(this);
   reload();
+  presets->Bind(wxEVT_BUTTON, [this, presets](wxCommandEvent&) { show_presets(presets); });
+  reveal_button_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { show_command(); });
   filter_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { reload_preserving_selection(); });
   servers_filter_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { reload_preserving_selection(); });
   results_filter_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { reload_preserving_selection(); });
@@ -160,8 +177,10 @@ JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
     menu.Append(1, L"Удалить запись");
     menu.Enable(1, list_->GetSelectedItemCount() == 1);
     menu.Append(2, L"Экспортировать выбранное…");
+    if (reveal_button_->IsEnabled()) menu.Append(3, L"Перейти к команде");
     menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { delete_selected(); }, 1);
     menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { export_entries(); }, 2);
+    menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { show_command(); }, 3);
     show_themed_menu(this, &menu);
   });
   Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
@@ -198,17 +217,26 @@ JournalWindow::~JournalWindow() {
 }
 
 void JournalWindow::reload_preserving_selection() {
+  const long focused = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_FOCUSED);
+  const auto focused_id = focused >= 0 && static_cast<std::size_t>(focused) < entries_.size()
+      ? entries_[static_cast<std::size_t>(focused)].id : std::string{};
   std::unordered_set<std::string> keep;
   for (long row : selected_rows()) keep.insert(entries_[static_cast<std::size_t>(row)].id);
   reload();
   long first = -1;
+  long next_focus = -1;
   for (std::size_t i = 0; i < entries_.size(); ++i) {
-    if (!keep.contains(entries_[i].id)) continue;
     const auto row = static_cast<long>(i);
+    if (entries_[i].id == focused_id) next_focus = row;
+    if (!keep.contains(entries_[i].id)) continue;
     if (first < 0) first = row;
     list_->SetItemState(row, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
   }
-  if (first >= 0) list_->EnsureVisible(first);
+  if (next_focus < 0) next_focus = first;
+  if (next_focus >= 0) {
+    list_->SetItemState(next_focus, wxLIST_STATE_FOCUSED, wxLIST_STATE_FOCUSED);
+    if (list_->HasFocus()) list_->EnsureVisible(next_focus);
+  }
   update_selection();
 }
 
@@ -227,13 +255,17 @@ bool JournalWindow::select_entry(const std::string& id) {
 }
 
 void JournalWindow::focus_entry(const std::string& id) {
-  if (id.empty() || select_entry(id)) return;
+  if (id.empty() || select_entry(id)) {
+    list_->SetFocus();
+    return;
+  }
   servers_filter_->SetSelection(0);
   results_filter_->SetSelection(0);
   period_->SetSelection(AllTime);
   filter_->ChangeValue(L"");
   reload();
-  if (!select_entry(id)) detail_->ChangeValue(L"Запись больше недоступна в журнале.");
+  if (select_entry(id)) list_->SetFocus();
+  else detail_->ChangeValue(L"Запись больше недоступна в журнале.");
 }
 
 void JournalWindow::delete_selected() {
@@ -267,17 +299,114 @@ std::vector<long> JournalWindow::selected_rows() const {
 
 void JournalWindow::update_selection() {
   const auto count = list_->GetSelectedItemCount();
+  const auto row = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+  const auto* entry = row >= 0 && static_cast<std::size_t>(row) < entries_.size()
+                          ? &entries_[static_cast<std::size_t>(row)] : nullptr;
   rerun_->Enable(count == 1);
   copy_->Enable(count == 1);
   delete_->Enable(count == 1);
   save_->Enable(!entries_.empty());
+  reveal_button_->Enable(reveal_ && count == 1 && entry && entry->kind == "command" && !entry->command_id.empty());
   if (count > 1) {
     detail_->ChangeValue(wxString::Format(L"Выбрано записей: %d. Их можно сохранить через «Экспорт…».", count));
     return;
   }
-  const auto row = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-  detail_->ChangeValue(row >= 0 && static_cast<std::size_t>(row) < entries_.size()
-      ? wxString::FromUTF8(entries_[static_cast<std::size_t>(row)].as_text()) : wxString{});
+  detail_->ChangeValue(entry ? wxString::FromUTF8(entry->as_text()) : wxString{});
+}
+
+void JournalWindow::show_command() {
+  const auto rows = selected_rows();
+  if (!reveal_ || rows.size() != 1) return;
+  const auto entry = entries_[static_cast<std::size_t>(rows.front())];
+  if (entry.kind != "command" || entry.command_id.empty()) return;
+  if (reveal_(entry)) Hide();
+  else wxMessageBox(L"Сохранённая команда или её VPS больше недоступны.", L"Журнал команд", wxOK | wxICON_INFORMATION, this);
+}
+
+void JournalWindow::save_presets(std::vector<JournalFilterPreset> presets) {
+  std::swap(settings_->journal_filter_presets, presets);
+  if (persist_ && !persist_()) {
+    std::swap(settings_->journal_filter_presets, presets);
+    wxMessageBox(L"Не удалось сохранить наборы фильтров.", L"Журнал команд", wxOK | wxICON_ERROR, this);
+  }
+}
+
+void JournalWindow::apply_preset(const JournalFilterPreset& preset) {
+  filter_->ChangeValue(wxString::FromUTF8(preset.query));
+  results_filter_->SetSelection(preset.result);
+  period_->SetSelection(preset.period);
+  wxDateTime from, through;
+  if (from.ParseISODate(wxString::FromUTF8(preset.from_date))) from_->SetValue(from);
+  if (through.ParseISODate(wxString::FromUTF8(preset.through_date))) to_->SetValue(through);
+  servers_filter_->SetSelection(0);
+  if (!preset.server_key.empty()) {
+    const auto existing = std::find(server_keys_.begin(), server_keys_.end(), preset.server_key);
+    if (existing == server_keys_.end()) {
+      servers_filter_->Append(wxString::FromUTF8(preset.server_label));
+      server_keys_.push_back(preset.server_key);
+      servers_filter_->SetSelection(static_cast<int>(server_keys_.size()));
+    } else {
+      servers_filter_->SetSelection(static_cast<int>(std::distance(server_keys_.begin(), existing)) + 1);
+    }
+  }
+  reload_preserving_selection();
+  list_->SetFocus();
+}
+
+void JournalWindow::show_presets(wxWindow* anchor) {
+  if (!settings_) return;
+  wxMenu menu;
+  menu.Append(1, L"Сохранить текущие фильтры…");
+  menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+    if (period_->GetSelection() == Custom && from_->GetValue() > to_->GetValue()) {
+      from_->SetFocus();
+      return;
+    }
+    wxTextEntryDialog dialog(this, L"Название набора фильтров", L"Сохранить набор");
+    if (dialog.ShowModal() != wxID_OK) return;
+    const auto name = dialog.GetValue().Strip(wxString::both);
+    if (name.empty()) return;
+    auto presets = settings_->journal_filter_presets;
+    const auto existing = std::find_if(presets.begin(), presets.end(), [&name](const auto& saved) {
+      return wxString::FromUTF8(saved.name).CmpNoCase(name) == 0;
+    });
+    if (existing != presets.end() &&
+        !ask_confirm(this, L"Набор уже есть", L"Сохранить текущие фильтры в набор «" + name + L"»?",
+                     L"Заменить", false, BtnIcon::Save)) return;
+    const auto server = servers_filter_->GetSelection();
+    JournalFilterPreset preset{
+        std::string(name.utf8_string()), server > 0 ? server_keys_.at(static_cast<std::size_t>(server - 1)) : "",
+        server > 0 ? std::string(servers_filter_->GetStringSelection().utf8_string()) : "",
+        std::string(filter_->GetValue().utf8_string()), results_filter_->GetSelection(), period_->GetSelection(),
+        std::string(from_->GetValue().FormatISODate().utf8_string()),
+        std::string(to_->GetValue().FormatISODate().utf8_string())};
+    if (existing == presets.end()) presets.push_back(std::move(preset));
+    else *existing = std::move(preset);
+    save_presets(std::move(presets));
+  }, 1);
+  const auto& presets = settings_->journal_filter_presets;
+  if (!presets.empty()) {
+    menu.Append(2, L"Удалить набор…");
+    menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+      auto saved = settings_->journal_filter_presets;
+      wxArrayString choices;
+      for (const auto& preset : saved) choices.Add(wxString::FromUTF8(preset.name));
+      wxSingleChoiceDialog dialog(this, L"Выберите набор фильтров для удаления.", L"Наборы фильтров", choices);
+      if (dialog.ShowModal() != wxID_OK || dialog.GetSelection() == wxNOT_FOUND) return;
+      saved.erase(saved.begin() + dialog.GetSelection());
+      save_presets(std::move(saved));
+    }, 2);
+    menu.AppendSeparator();
+    int id = 100;
+    for (const auto& preset : presets) {
+      auto label = wxString::FromUTF8(preset.name);
+      label.Replace(L"&", L"&&");
+      label.Replace(L"\t", L" ");
+      menu.Append(id, label);
+      menu.Bind(wxEVT_MENU, [this, preset](wxCommandEvent&) { apply_preset(preset); }, id++);
+    }
+  }
+  show_themed_menu(this, &menu, anchor->ClientToScreen(wxPoint(0, anchor->GetClientSize().y)));
 }
 
 void JournalWindow::export_entries() {
@@ -329,10 +458,15 @@ void JournalWindow::export_entries() {
   }
   refresh();
   dialog.CentreOnParent();
-  if (dialog.ShowModal() != wxID_OK) return;
+  scope->SetFocus();
+  const int decision = dialog.ShowModal();
+  list_->SetFocus();
+  if (decision != wxID_OK) return;
   wxFileDialog file(this, L"Сохранить журнал", L"", L"journal.txt", L"Текст (*.txt)|*.txt",
                     wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
-  if (file.ShowModal() != wxID_OK) return;
+  const int location = file.ShowModal();
+  list_->SetFocus();
+  if (location != wxID_OK) return;
   try {
     atomic_write_text(std::filesystem::path(file.GetPath().ToStdWstring()), text);
   } catch (const std::exception& exception) {
@@ -357,6 +491,7 @@ void JournalWindow::reload() {
   const auto previous = servers_filter_->GetSelection();
   const auto server = previous > 0 && static_cast<std::size_t>(previous) <= server_keys_.size()
       ? server_keys_[static_cast<std::size_t>(previous - 1)] : std::string{};
+  const auto previous_server_label = servers_filter_->GetStringSelection();
   servers_filter_->Clear();
   servers_filter_->Append(L"Все VPS");
   server_keys_.clear();
@@ -370,6 +505,11 @@ void JournalWindow::reload() {
     servers_filter_->Append(caption);
     server_keys_.push_back(key);
     if (key == server) index = static_cast<int>(server_keys_.size());
+  }
+  if (index == 0 && !server.empty()) {
+    servers_filter_->Append(previous_server_label);
+    server_keys_.push_back(server);
+    index = static_cast<int>(server_keys_.size());
   }
   servers_filter_->SetSelection(index);
   const int result = results_filter_->GetSelection();

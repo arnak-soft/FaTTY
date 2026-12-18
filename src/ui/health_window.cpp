@@ -513,6 +513,8 @@ HealthWindow::HealthWindow(wxWindow* parent, HealthMonitor* monitor, Config* con
   SetName(L"card-page");
   auto* refresh_sel = make_button(this, L"Обновить выбранный", BtnIcon::Refresh);
   auto* refresh_all = make_button(this, L"Обновить все", BtnIcon::Repeat);
+  problems_only_ = new ThemedCheckBox(this, wxID_ANY, L"Только проблемные");
+  problems_only_->SetToolTip(L"Предупреждения, потеря связи и устаревшие замеры");
   auto_label_ = new wxStaticText(this, wxID_ANY, L"");
   auto_label_->SetName(L"muted");
   auto_label_->SetForegroundColour(Theme::muted());
@@ -540,6 +542,7 @@ HealthWindow::HealthWindow(wxWindow* parent, HealthMonitor* monitor, Config* con
   auto* top = new wxBoxSizer(wxHORIZONTAL);
   top->Add(refresh_sel, 0, wxRIGHT, 8);
   top->Add(refresh_all, 0, wxRIGHT, 12);
+  top->Add(problems_only_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 12);
   top->Add(auto_label_, 1, wxALIGN_CENTER_VERTICAL);
 
   auto* root = new wxBoxSizer(wxVERTICAL);
@@ -557,10 +560,15 @@ HealthWindow::HealthWindow(wxWindow* parent, HealthMonitor* monitor, Config* con
   refresh_all->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     if (on_refresh_all_) on_refresh_all_();
   });
+  problems_only_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { reload(); });
   reload();
   freshness_timer_.SetOwner(this);
   Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
     if (!IsShownOnScreen()) return;
+    if (problems_only_->GetValue() && visible_servers() != visible_ids_) {
+      reload();
+      return;
+    }
     for (auto* tile : list_->GetChildren()) tile->Refresh();
     const auto* server = config_ ? config_->server_by_id(selected_id_) : nullptr;
     if (!server || !freshness_) return;
@@ -579,22 +587,6 @@ HealthWindow::~HealthWindow() { alive_->store(false); }
 
 void HealthWindow::reload() {
   if (!config_ || !monitor_) return;
-  if (selected_id_.empty()) {
-    for (const auto& s : config_->servers) {
-      if (!s.archived) {
-        selected_id_ = s.id;
-        break;
-      }
-    }
-  } else if (auto* cur = config_->server_by_id(selected_id_); cur && cur->archived) {
-    selected_id_.clear();
-    for (const auto& s : config_->servers) {
-      if (!s.archived) {
-        selected_id_ = s.id;
-        break;
-      }
-    }
-  }
   rebuild_cards();
   show_detail();
   wxString auto_text;
@@ -625,12 +617,33 @@ void HealthWindow::select_server(const std::string& id) {
 
 std::string HealthWindow::selected_id() const { return selected_id_; }
 
-void HealthWindow::rebuild_cards() {
-  if (!list_ || !list_sz_ || !config_) return;
-  list_sz_->Clear(true);
-  const auto st = settings_ ? *settings_ : AppSettings{};
+std::vector<std::string> HealthWindow::visible_servers() const {
+  std::vector<std::string> ids;
+  if (!monitor_ || !config_) return ids;
+  const auto& settings = settings_ ? *settings_ : config_->settings;
+  const auto now = unix_now();
   for (const auto& server : config_->servers) {
     if (server.archived) continue;
+    if (problems_only_->GetValue()) {
+      if (!server.health_enabled) continue;
+      const auto snap = view_snap(monitor_->snapshot(server.id), settings, server.health_ignore);
+      if (!health_level_is_alert(snap.level) && !health_data_stale(snap, settings.health_interval_sec, now)) continue;
+    }
+    ids.push_back(server.id);
+  }
+  return ids;
+}
+
+void HealthWindow::rebuild_cards() {
+  if (!list_ || !list_sz_ || !config_ || !monitor_) return;
+  visible_ids_ = visible_servers();
+  if (std::find(visible_ids_.begin(), visible_ids_.end(), selected_id_) == visible_ids_.end()) {
+    selected_id_ = visible_ids_.empty() ? std::string{} : visible_ids_.front();
+  }
+  list_sz_->Clear(true);
+  const auto st = settings_ ? *settings_ : AppSettings{};
+  for (const auto& id : visible_ids_) {
+    const auto& server = *config_->server_by_id(id);
     auto* card = new HostCard(list_, this);
     auto snap = view_snap(monitor_->snapshot(server.id), st, server.health_ignore);
     snap.server_id = server.id;
@@ -650,6 +663,11 @@ void HealthWindow::rebuild_cards() {
               health_spark_disk_pct(cache));
     list_sz_->Add(card, 0, wxEXPAND | wxBOTTOM, FromDIP(8));
   }
+  if (visible_ids_.empty() && problems_only_->GetValue()) {
+    auto* empty = new wxStaticText(list_, wxID_ANY, L"Нет VPS с проблемами");
+    empty->SetForegroundColour(Theme::muted());
+    list_sz_->Add(empty, 0, wxALL, FromDIP(12));
+  }
   list_->FitInside();
   list_->Layout();
 }
@@ -661,7 +679,8 @@ void HealthWindow::show_detail() {
   auto* root = new wxBoxSizer(wxVERTICAL);
   auto* s = config_->server_by_id(selected_id_);
   if (!s) {
-    auto* empty = new wxStaticText(detail_, wxID_ANY, L"Выберите VPS слева.");
+    auto* empty = new wxStaticText(detail_, wxID_ANY,
+        problems_only_->GetValue() ? L"Здесь появятся данные выбранного проблемного VPS." : L"Выберите VPS слева.");
     empty->SetForegroundColour(Theme::muted());
     root->Add(empty, 0, wxALL, 12);
     detail_->SetSizer(root);

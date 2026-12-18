@@ -123,6 +123,7 @@ void FileEditorDialog::save_finished(const std::string& error, std::optional<Rem
       column->Add(new wxStaticText(body, wxID_ANY, title), 0, wxBOTTOM, FromDIP(6));
       auto* text = new wxTextCtrl(body, wxID_ANY, wxString::FromUTF8(content), wxDefaultPosition, wxDefaultSize,
                                   wxTE_MULTILINE | wxTE_READONLY | wxHSCROLL);
+      text->SetName(title);
       style_text(text, true);
       column->Add(text, 1, wxEXPAND);
       versions->Add(column, 1, wxEXPAND | wxALL, FromDIP(6));
@@ -172,6 +173,7 @@ void FileEditorDialog::save_finished(const std::string& error, std::optional<Rem
   close_button_->Enable();
   update_meta();
   if (!conflict) wxMessageBox(wxString::FromUTF8(error), L"Файл не сохранён", wxOK | wxICON_ERROR, this);
+  text_->SetFocus();
 }
 
 void FileEditorDialog::on_close(wxCloseEvent& e) {

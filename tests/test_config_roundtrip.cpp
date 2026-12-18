@@ -52,6 +52,8 @@ void test_config_roundtrip() {
   cfg.settings.extra_programs.push_back(tool);
   cfg.settings.last_group_by_server[s.id] = grp.id;
   cfg.settings.extended_command_columns = true;
+  cfg.settings.journal_filter_presets.push_back({"Ошибки VPS", s.id, s.name, "ошибка", 1, 3,
+                                                  "2026-01-01", "2026-01-02"});
   cfg.settings.sort_servers_by_usage = true;
   cfg.settings.console_collapsed = true;
   cfg.settings.health_auto = true;
@@ -97,6 +99,11 @@ void test_config_roundtrip() {
          changes.find("Автоматический порядок VPS → выключено") != std::string::npos &&
          changes.find("synthetic-secret") == std::string::npos, "restoration shows changed objects and settings without credentials");
   expect(loaded.settings.extended_command_columns, "roundtrip extended command columns");
+  expect(loaded.settings.journal_filter_presets.size() == 1 &&
+         loaded.settings.journal_filter_presets.front().server_key == s.id &&
+         loaded.settings.journal_filter_presets.front().period == 3 &&
+         loaded.settings.journal_filter_presets.front().through_date == "2026-01-02" &&
+         loaded.settings.journal_filter_presets.front().query == "ошибка", "roundtrip journal filter preset");
   expect(loaded.settings.sort_servers_by_usage, "roundtrip automatic VPS ordering preference");
   expect(loaded.settings.console_collapsed, "roundtrip console collapsed");
   const auto export_path = dir / "export.json";
@@ -196,6 +203,9 @@ void test_config_roundtrip() {
     auto job = BackupJob::make_new(ns.id);
     job.name = "db";
     job.db_password = "db-secret";
+    job.last_status = "error";
+    job.last_success_unix = 12345;
+    job.last_success_duration_sec = 2.5;
     no_vault.backup_jobs.push_back(job);
     no_vault.settings.no_master_password = true;
     no_vault.has_vault = false;
@@ -220,6 +230,8 @@ void test_config_roundtrip() {
     expect(!reloaded.needs_migration, "reload no migration when opted out");
     expect(reloaded.servers[0].password == "plain-secret", "DPAPI password roundtrip");
     expect(reloaded.backup_jobs[0].db_password == "db-secret", "DPAPI db password roundtrip");
+    expect(reloaded.backup_jobs[0].last_success_duration_sec == 2.5 &&
+           reloaded.backup_jobs[0].last_status == "error", "last successful backup duration survives a later error");
   }
 
   std::filesystem::remove_all(dir, ec);

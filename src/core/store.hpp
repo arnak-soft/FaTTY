@@ -185,6 +185,7 @@ struct BackupJob {
   double last_success_unix = 0;
   std::string last_archive_name;
   std::int64_t last_archive_bytes = 0;
+  std::optional<double> last_success_duration_sec;
 
   static BackupJob make_new(const std::string& source_server_id);
   BackupJob duplicate(const std::string& new_name = "") const;
@@ -194,6 +195,17 @@ struct TodoItem {
   std::string id;
   std::string text;
   bool done = false;
+};
+
+struct JournalFilterPreset {
+  std::string name;
+  std::string server_key;
+  std::string server_label;
+  std::string query;
+  int result = 0;
+  int period = 0;
+  std::string from_date;
+  std::string through_date;
 };
 
 struct AppSettings {
@@ -227,6 +239,7 @@ struct AppSettings {
   std::vector<ExtraProgram> extra_programs;
   int default_command_timeout = 180;
   int journal_max_entries = 5000;
+  std::vector<JournalFilterPreset> journal_filter_presets;
   bool clear_output_before_run = false;
   bool advance_command_after_run = true;
   // Если true — после подключения Shell сессионный переключатель «вывод команд в Shell» включается сам.
