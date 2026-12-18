@@ -102,6 +102,18 @@ void test_vps_backup() {
   job.interval_sec = 3600;
   expect(!backup_job_is_due(job, 200), "not due yet");
   expect(backup_job_is_due(job, 100 + 3600), "due after interval");
+  expect(backup_next_client_run(job, 200) == 3700, "client estimate matches the eligibility timer");
+  BackupJob cron_job = job;
+  cron_job.cron_installed = true;
+  cron_job.cron_interval_sec = 7 * 3600;
+  cron_job.cron_utc_offset_minutes = parse_cron_utc_offset("+0530");
+  expect(cron_job.cron_utc_offset_minutes == 330 && parse_cron_utc_offset("-0345") == -225 &&
+         !parse_cron_utc_offset("+1460"), "cron clock offset supports signed partial-hour time zones");
+  expect(backup_next_cron_run(cron_job, 86400 + 18 * 3600) == 86400 + 18 * 3600 + 45 * 60,
+         "installed cron interval resets at server midnight");
+  cron_job.cron_interval_sec = 24 * 3600;
+  expect(backup_next_cron_run(cron_job, 86400) == 86400 + 21 * 3600 + 45 * 60,
+         "daily cron uses the server clock and installed interval");
 
   auto name = backup_archive_basename(job, 1'700'000'000);
   expect(is_backup_archive_name(name, job.id), "archive name matches job");

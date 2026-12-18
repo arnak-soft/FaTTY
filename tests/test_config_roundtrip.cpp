@@ -24,6 +24,7 @@ void test_config_roundtrip() {
   s.username = "root";
   s.remote_shell = "sh";
   s.environment = ServerEnvironment::Production;
+  s.sftp_bookmarks = {"/etc", "/var/www"};
   cfg.servers.push_back(s);
 
   auto grp = CommandGroup::make_new(s.id, "deploy");
@@ -84,6 +85,17 @@ void test_config_roundtrip() {
   expect(loaded.servers.size() == 1, "roundtrip server count");
   expect(loaded.servers[0].remote_shell == "sh", "roundtrip server shell");
   expect(loaded.servers[0].environment == ServerEnvironment::Production, "roundtrip production environment");
+  expect(loaded.servers[0].sftp_bookmarks == s.sftp_bookmarks, "roundtrip per-server SFTP bookmarks");
+  expect(describe_profile_changes(cfg, loaded).empty(), "restoration compares normalized profiles");
+  Config restored = loaded;
+  restored.commands.clear();
+  restored.settings.sort_servers_by_usage = false;
+  restored.servers[0].notes = "different";
+  restored.servers[0].password = "synthetic-secret";
+  const auto changes = describe_profile_changes(loaded, restored);
+  expect(changes.find("Исчезнет «pull · srv»") != std::string::npos && changes.find("Изменится «srv»") != std::string::npos &&
+         changes.find("Автоматический порядок VPS → выключено") != std::string::npos &&
+         changes.find("synthetic-secret") == std::string::npos, "restoration shows changed objects and settings without credentials");
   expect(loaded.settings.extended_command_columns, "roundtrip extended command columns");
   expect(loaded.settings.sort_servers_by_usage, "roundtrip automatic VPS ordering preference");
   expect(loaded.settings.console_collapsed, "roundtrip console collapsed");
@@ -93,6 +105,7 @@ void test_config_roundtrip() {
   import_into_config(imported, read_export(export_path), "merge", false);
   expect(imported.servers.size() == 1 && imported.servers[0].environment == ServerEnvironment::Production,
          "export and import preserve production environment");
+  expect(imported.servers[0].sftp_bookmarks == s.sftp_bookmarks, "export and import preserve SFTP bookmarks");
   expect(loaded.servers[0].archived, "roundtrip server archived");
   expect(loaded.servers[0].general_working_dir == "/home/shared", "roundtrip general_working_dir");
   expect(loaded.servers[0].app_dir == "/var/www/site", "roundtrip app_dir");

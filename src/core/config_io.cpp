@@ -214,6 +214,7 @@ json build_export_payload(const Config& config, bool include_secrets, bool inclu
         {"environment", server_environment_key(server.environment)},
         {"archived", server.archived},
         {"general_working_dir", server.general_working_dir},
+        {"sftp_bookmarks", server.sftp_bookmarks},
     };
     if (include_secrets) {
       item["password"] = server.password;
@@ -430,6 +431,7 @@ ImportResult import_into_config(Config& config, const json& data, const std::str
       s.environment = server_environment_from_key(raw.value("environment", ""));
       s.archived = raw.value("archived", false);
       s.general_working_dir = trim(raw.value("general_working_dir", ""));
+      s.sftp_bookmarks = parse_sftp_bookmarks(raw.value("sftp_bookmarks", json::array()));
       imported_servers.push_back(std::move(s));
     }
   }

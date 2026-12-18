@@ -36,6 +36,7 @@ struct JournalEntry {
   std::string output;
 
   std::string target() const;
+  std::optional<double> started_unix() const;
   std::string started_display() const;
   std::string duration_display() const;
   std::string status_display() const;
@@ -43,6 +44,7 @@ struct JournalEntry {
   std::string compact_when() const;
   std::string last_run_label() const;
   std::string as_text() const;
+  std::string export_text(bool show_command, bool show_address, bool show_output) const;
 };
 
 struct CommandRunStats {

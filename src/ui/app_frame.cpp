@@ -886,7 +886,10 @@ void AppFrame::build_ui() {
   title_quirk_timer_.SetOwner(this);
   Bind(wxEVT_TIMER, [this](wxTimerEvent& e) {
     if (&e.GetTimer() == &busy_timer_) update_busy_indicator();
-    else if (&e.GetTimer() == &result_fade_timer_) refresh_result_colours();
+    else if (&e.GetTimer() == &result_fade_timer_) {
+      refresh_result_colours();
+      refresh_server_health();
+    }
     else if (&e.GetTimer() == &title_quirk_timer_) {
       if (!title_before_quirk_.empty()) {
         SetTitle(wxString::FromUTF8(title_before_quirk_));
@@ -1308,7 +1311,7 @@ void AppFrame::open_files_for_selected() {
     return;
   }
   auto start = guess_start_path(config_.commands_for(s->id));
-  auto* win = new FilesWindow(files_host_, *s, start, &config_.settings, [this] { persist(); });
+  auto* win = new FilesWindow(files_host_, *s, start, &config_, [this] { return persist(); });
   files_windows_[s->id] = win;
   files_host_sz_->Add(win, 1, wxEXPAND);
   win->Show();
@@ -1901,6 +1904,8 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
       const auto th = health_thresholds_of(config_.settings);
       apply_health_thresholds(snap, th, s.health_ignore);
       const auto badges = health_list_badges(snap, th, s.health_enabled);
+      const bool stale = s.health_enabled && !snap.checking &&
+                         health_data_stale(snap, config_.settings.health_interval_sec);
       std::vector<ListCellBadge> cells;
       cells.reserve(badges.size());
       for (const auto& b : badges) {
@@ -1909,7 +1914,8 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
       const auto ids = server_column_ids();
       for (int col = 0; col < static_cast<int>(ids.size()); ++col) {
         if (ids[static_cast<std::size_t>(col)] == "health") {
-          servers_->SetItemBadges(row, col, std::move(cells));
+          if (stale) servers_->SetItem(row, col, L"Устарело");
+          else servers_->SetItemBadges(row, col, std::move(cells));
           break;
         }
       }
@@ -2322,6 +2328,7 @@ void AppFrame::refresh_server_health() {
     const auto idx = static_cast<std::size_t>(servers_->GetItemData(row));
     if (idx >= config_.servers.size()) continue;
     const auto& s = config_.servers[idx];
+    if (s.archived) continue;
     auto snap = health_->snapshot(s.id);
     apply_health_thresholds(snap, th, s.health_ignore);
     const auto badges = health_list_badges(snap, th, s.health_enabled);
@@ -2330,6 +2337,10 @@ void AppFrame::refresh_server_health() {
     for (const auto& b : badges) {
       cells.push_back({health_badge_colour(b.level), wxString::FromUTF8(b.tip)});
     }
+    const bool stale = s.health_enabled && !snap.checking &&
+                       health_data_stale(snap, config_.settings.health_interval_sec);
+    servers_->SetItem(row, health_col, stale ? L"Устарело" : L"");
+    if (stale) cells.clear();
     servers_->SetItemBadges(row, health_col, std::move(cells));
     wxColour row_colour = Theme::text();
     if (s.health_enabled && (snap.level == HealthLevel::Crit || snap.level == HealthLevel::Offline)) {
@@ -3638,8 +3649,12 @@ void AppFrame::restore_profile() {
                                          L"Открытые Shell и SFTP будут закрыты.",
                                          restored.servers.size(), restored.groups.size(), restored.commands.size(),
                                          restored.bundles.size(), restored.backup_jobs.size());
-    if (!ask_confirm(this, L"Состав сохранённого профиля", summary, L"Восстановить", false,
-                     BtnIcon::Repeat, profile_inventory(restored))) return;
+    const auto changes = describe_profile_changes(config_, restored);
+    const auto details = wxString(L"Изменения относительно текущего профиля\n\n") +
+        (changes.empty() ? wxString(L"Настройки и состав совпадают.") : wxString::FromUTF8(changes)) +
+        L"\n\nСостав сохранённого профиля\n\n" + profile_inventory(restored);
+    if (!ask_confirm(this, L"Предпросмотр восстановления", summary, L"Восстановить", false,
+                     BtnIcon::Repeat, details)) return;
 
     SessionVault restored_vault;
     if (restored.has_vault) {

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace fatty {
 using json = nlohmann::json;
@@ -286,6 +287,20 @@ std::string command_display_folder(const Config& config, const Command& command)
     return trim(s->general_working_dir);
   }
   return {};
+}
+
+std::vector<std::string> parse_sftp_bookmarks(const json& bookmarks) {
+  std::vector<std::string> paths;
+  if (!bookmarks.is_array()) return paths;
+  for (const auto& item : bookmarks) {
+    if (!item.is_string()) continue;
+    const auto path = item.get<std::string>();
+    if (!path.empty() && path.front() == '/' && path.find('\0') == std::string::npos &&
+        std::find(paths.begin(), paths.end(), path) == paths.end()) {
+      paths.push_back(path);
+    }
+  }
+  return paths;
 }
 
 std::string normalize_remote_shell(std::string_view shell) {
@@ -766,6 +781,7 @@ Config load_config_from(const std::filesystem::path& path) {
     s.environment = server_environment_from_key(raw.value("environment", ""));
     s.archived = raw.value("archived", false);
     s.general_working_dir = trim(raw.value("general_working_dir", ""));
+    s.sftp_bookmarks = parse_sftp_bookmarks(raw.value("sftp_bookmarks", json::array()));
     s.app_dir = trim(raw.value("app_dir", ""));
     s.git_branch = trim(raw.value("git_branch", ""));
     s.pm2_name = trim(raw.value("pm2_name", ""));
@@ -881,6 +897,11 @@ Config load_config_from(const std::filesystem::path& path) {
     j.schedule_mode = backup_schedule_from_key(raw.value("schedule_mode", std::string("client")));
     j.interval_sec = json_int(raw, "interval_sec", 86400, kBackupIntervalMinSec, kBackupIntervalMaxSec);
     j.cron_installed = raw.value("cron_installed", false);
+    if (raw.contains("cron_utc_offset_minutes") && raw["cron_utc_offset_minutes"].is_number_integer()) {
+      const auto offset = raw["cron_utc_offset_minutes"].get<int>();
+      if (offset >= -14 * 60 && offset <= 14 * 60) j.cron_utc_offset_minutes = offset;
+    }
+    j.cron_interval_sec = json_int(raw, "cron_interval_sec", 0, 0, kBackupIntervalMaxSec);
     j.last_cron_result_unix = std::max(0.0, raw.value("last_cron_result_unix", 0.0));
     try {
       j.max_total_bytes = std::max<std::int64_t>(kBackupMaxTotalMinBytes, raw.value("max_total_bytes", j.max_total_bytes));
@@ -1116,27 +1137,20 @@ void save_config(Config& config, SessionVault& vault) {
   save_config_to(config, vault, config_path());
 }
 
-void save_config_to(Config& config, SessionVault& vault, const std::filesystem::path& path) {
-  const bool use_vault = vault.unlocked() && vault.meta() != nullptr;
-  if (config.has_vault && !use_vault) {
-    throw VaultLocked("Нельзя сохранить конфиг без мастер-пароля");
-  }
-  if (!use_vault) {
-    config.settings.no_master_password = true;
-  } else {
-    config.settings.no_master_password = false;
-  }
+namespace {
+
+json config_payload(const Config& config, const SessionVault* vault, bool saving) {
   json payload;
-  if (use_vault) {
+  if (vault) {
     payload["vault"] = {
-        {"kdf", vault.meta()->kdf},
-        {"iterations", vault.meta()->iterations},
-        {"salt", vault.meta()->salt},
-        {"verifier", vault.meta()->verifier},
+        {"kdf", vault->meta()->kdf},
+        {"iterations", vault->meta()->iterations},
+        {"salt", vault->meta()->salt},
+        {"verifier", vault->meta()->verifier},
     };
   }
   payload["servers"] = json::array();
-  for (auto& s : config.servers) {
+  for (const auto& s : config.servers) {
     json item = {
         {"id", s.id},
         {"name", s.name},
@@ -1157,17 +1171,16 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"environment", server_environment_key(s.environment)},
         {"archived", s.archived},
         {"general_working_dir", s.general_working_dir},
+        {"sftp_bookmarks", s.sftp_bookmarks},
         {"app_dir", s.app_dir},
         {"git_branch", s.git_branch},
         {"pm2_name", s.pm2_name},
     };
-    if (use_vault) {
-      item["password_vault"] = s.password.empty() ? "" : vault.encrypt_secret(s.password);
-      s.password_blob = item["password_vault"].get<std::string>();
-    } else {
+    if (vault) {
+      item["password_vault"] = s.password.empty() ? "" : vault->encrypt_secret(s.password);
+    } else if (saving) {
       item["password_vault"] = "";
       item["password_encrypted"] = s.password.empty() ? "" : dpapi_protect(s.password);
-      s.password_blob.clear();
     }
     payload["servers"].push_back(std::move(item));
   }
@@ -1225,8 +1238,7 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
     });
   }
   payload["backup_jobs"] = json::array();
-  for (auto& j : config.backup_jobs) {
-    clamp_backup_job(j);
+  for (const auto& j : config.backup_jobs) {
     json actions = json::array();
     for (auto a : j.overflow_actions) actions.push_back(backup_action_key(a));
     json item = {
@@ -1248,6 +1260,7 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"schedule_mode", backup_schedule_key(j.schedule_mode)},
         {"interval_sec", j.interval_sec},
         {"cron_installed", j.cron_installed},
+        {"cron_interval_sec", j.cron_interval_sec},
         {"last_cron_result_unix", j.last_cron_result_unix},
         {"max_total_bytes", j.max_total_bytes},
         {"overflow_at_pct", j.overflow_at_pct},
@@ -1264,14 +1277,13 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
         {"last_archive_name", j.last_archive_name},
         {"last_archive_bytes", j.last_archive_bytes},
     };
-    if (use_vault) {
+    if (j.cron_utc_offset_minutes) item["cron_utc_offset_minutes"] = *j.cron_utc_offset_minutes;
+    if (vault) {
       item["db_password_vault"] =
-          j.db_password.empty() ? j.db_password_blob : vault.encrypt_secret(j.db_password);
-      j.db_password_blob = item["db_password_vault"].get<std::string>();
-    } else {
+          j.db_password.empty() ? j.db_password_blob : vault->encrypt_secret(j.db_password);
+    } else if (saving) {
       item["db_password_vault"] = "";
       item["db_password_encrypted"] = j.db_password.empty() ? "" : dpapi_protect(j.db_password);
-      j.db_password_blob.clear();
     }
     payload["backup_jobs"].push_back(std::move(item));
   }
@@ -1308,7 +1320,7 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
       {"shell_follow_command_cwd", config.settings.shell_follow_command_cwd},
       {"advance_command_after_run", config.settings.advance_command_after_run},
       {"allow_short_master_password", config.settings.allow_short_master_password},
-      {"no_master_password", config.settings.no_master_password},
+      {"no_master_password", saving ? vault == nullptr : config.settings.no_master_password},
       {"master_password_max_attempts", config.settings.master_password_max_attempts},
       {"master_password_lockout_minutes", config.settings.master_password_lockout_minutes},
       {"theme", config.settings.theme},
@@ -1355,12 +1367,149 @@ void save_config_to(Config& config, SessionVault& vault, const std::filesystem::
       {"health_show_docker", config.settings.health_show_docker},
       {"health_show_docker_disks", config.settings.health_show_docker_disks},
   };
-  payload["settings"] = settings;
+  payload["settings"] = std::move(settings);
+  return payload;
+}
+
+std::string describe_collection_changes(const json& current, const json& restored, const json& old_servers,
+                                        const json& new_servers, const char* heading) {
+  const auto by_id = [](const json& objects) {
+    std::unordered_map<std::string, const json*> map;
+    for (const auto& item : objects) map.emplace(item.at("id").get<std::string>(), &item);
+    return map;
+  };
+  const auto label = [](const json& item, const auto& servers) {
+    auto name = item.value("name", item.value("text", std::string{}));
+    if (name.empty()) name = item.value("host", std::string("Без названия"));
+    const auto server = servers.find(item.value("server_id", item.value("source_server_id", std::string{})));
+    if (server != servers.end()) {
+      const auto server_name = server->second->value("name", std::string{});
+      if (!server_name.empty()) name += " · " + server_name;
+    }
+    return "«" + name + "»";
+  };
+  const auto old_items = by_id(current);
+  const auto new_items = by_id(restored);
+  const auto old_hosts = by_id(old_servers);
+  const auto new_hosts = by_id(new_servers);
+  std::vector<std::string> old_order;
+  std::vector<std::string> new_order;
+  std::string changes;
+  for (const auto& item : current) {
+    const auto id = item.at("id").get<std::string>();
+    const auto next = new_items.find(id);
+    if (next == new_items.end()) {
+      changes += "− Исчезнет " + label(item, old_hosts) + "\n";
+      continue;
+    }
+    old_order.push_back(id);
+    if (item != *next->second) {
+      const auto before = label(item, old_hosts);
+      const auto after = label(*next->second, new_hosts);
+      changes += "↻ Изменится " + before + (before == after ? "" : " → " + after) + "\n";
+    }
+  }
+  for (const auto& item : restored) {
+    const auto id = item.at("id").get<std::string>();
+    if (old_items.contains(id)) new_order.push_back(id);
+    else changes += "+ Появится " + label(item, new_hosts) + "\n";
+  }
+  if (old_order != new_order) changes += "↻ Изменится порядок существующих записей\n";
+  return changes.empty() ? std::string{} : std::string(heading) + "\n" + changes + "\n";
+}
+
+}  // namespace
+
+std::string describe_profile_changes(const Config& current, const Config& restored) {
+  auto before = config_payload(current, nullptr, false);
+  auto after = config_payload(restored, nullptr, false);
+  for (auto* profile : {&before, &after}) {
+    for (auto& job : (*profile)["backup_jobs"]) {
+      for (const auto* key : {"last_run_unix", "last_status", "last_error", "last_success_unix", "last_archive_name",
+                              "last_archive_bytes", "last_cron_result_unix", "cron_utc_offset_minutes"}) job.erase(key);
+    }
+  }
+  std::string changes;
+  for (const auto& [key, title] : {std::pair{"servers", "VPS"}, {"groups", "Группы"}, {"commands", "Команды"},
+                                  {"bundles", "Связки"}, {"backup_jobs", "Задания бэкапа"}, {"presets", "Пресеты"}}) {
+    changes += describe_collection_changes(before[key], after[key], before["servers"], after["servers"], title);
+  }
+  const auto& old_settings = before["settings"];
+  const auto& new_settings = after["settings"];
+  changes += describe_collection_changes(old_settings["todos"], new_settings["todos"],
+                                         before["servers"], after["servers"], "Локальные задачи");
+  static const std::map<std::string_view, std::string_view> names = {
+      {"confirm_before_run", "Подтверждение запуска команд"}, {"check_updates_on_start", "Проверка обновлений при запуске"},
+      {"putty_path", "Путь к PuTTY"}, {"winscp_path", "Путь к WinSCP"}, {"ssh_path", "Путь к SSH"},
+      {"extra_programs", "Внешние программы"}, {"default_command_timeout", "Таймаут команд"},
+      {"journal_max_entries", "Размер журнала"}, {"clear_output_before_run", "Очистка вывода перед запуском"},
+      {"quick_history_per_group", "Раздельная история по группам"}, {"quick_history", "История быстрых команд"},
+      {"sort_servers_by_usage", "Автоматический порядок VPS"}, {"automation_to_shell_when_connected", "Вывод команд в Shell"},
+      {"shell_follow_command_cwd", "Переход Shell в каталог команды"}, {"advance_command_after_run", "Переход к следующей команде"},
+      {"allow_short_master_password", "Короткий мастер-пароль"}, {"master_password_max_attempts", "Число попыток ввода пароля"},
+      {"master_password_lockout_minutes", "Длительность блокировки"}, {"theme", "Тема"},
+      {"terminal_font_pt", "Размер шрифта терминала"}, {"show_command_folder_column", "Колонка каталога команд"},
+      {"extended_command_columns", "Подробные колонки команд"}, {"notify_when_unfocused", "Уведомления о завершении"},
+      {"backup_enabled", "Автоматические копии профиля"}, {"backup_show_all_servers", "Показ заданий всех VPS"},
+      {"health_auto", "Автопроверка состояния"}, {"health_interval_sec", "Интервал проверки состояния"},
+      {"health_timeout_sec", "Таймаут проверки состояния"}, {"hosting_providers", "Пользовательские провайдеры"},
+      {"column_widths", "Ширина колонок"}, {"column_order", "Порядок колонок"}, {"workspace_mode", "Рабочая область"},
+      {"console_collapsed", "Отображение панели вывода"}, {"result_fade_pct", "Контраст старых результатов"},
+      {"result_fade_sec", "Время затухания результатов"},
+  };
+  std::string settings;
+  if (current.has_vault != restored.has_vault || (current.has_vault &&
+      (current.vault.salt != restored.vault.salt || current.vault.verifier != restored.vault.verifier))) {
+    settings += "↻ Изменится защита профиля\n";
+  }
+  bool health_limits = false;
+  bool health_metrics = false;
+  for (auto it = old_settings.begin(); it != old_settings.end(); ++it) {
+    if (it.value() == new_settings.at(it.key())) continue;
+    if (const auto name = names.find(it.key()); name != names.end()) {
+      settings += "↻ " + std::string(name->second);
+      if (it.value().is_boolean()) {
+        settings += " → ";
+        settings += new_settings.at(it.key()).get<bool>() ? "включено" : "выключено";
+      } else if (it.value().is_number() || it.key() == "theme") {
+        const auto value = [](const json& raw) {
+          if (raw == "dark") return std::string("тёмная");
+          if (raw == "light") return std::string("светлая");
+          return raw.dump();
+        };
+        settings += ": " + value(it.value()) + " → " + value(new_settings.at(it.key()));
+      }
+      settings += "\n";
+    } else if (it.key().ends_with("_warn") || it.key().ends_with("_crit")) {
+      health_limits = true;
+    } else if (it.key().starts_with("health_show_")) {
+      health_metrics = true;
+    }
+  }
+  if (health_limits) settings += "↻ Пороги предупреждений о состоянии VPS\n";
+  if (health_metrics) settings += "↻ Метрики состояния VPS\n";
+  if (!settings.empty()) changes += "Настройки\n" + settings;
+  return changes;
+}
+
+void save_config_to(Config& config, SessionVault& vault, const std::filesystem::path& path) {
+  const bool use_vault = vault.unlocked() && vault.meta() != nullptr;
+  if (config.has_vault && !use_vault) {
+    throw VaultLocked("Нельзя сохранить конфиг без мастер-пароля");
+  }
+  for (auto& job : config.backup_jobs) clamp_backup_job(job);
+  const auto payload = config_payload(config, use_vault ? &vault : nullptr, true);
   try {
     atomic_write_text(path, payload.dump(2));
   } catch (const std::exception& exc) {
     log_error(std::string("save_config_to: ") + path.string() + ": " + exc.what());
     throw;
+  }
+  for (std::size_t i = 0; i < config.servers.size(); ++i) {
+    config.servers[i].password_blob = payload["servers"][i]["password_vault"].get<std::string>();
+  }
+  for (std::size_t i = 0; i < config.backup_jobs.size(); ++i) {
+    config.backup_jobs[i].db_password_blob = payload["backup_jobs"][i]["db_password_vault"].get<std::string>();
   }
   if (use_vault) {
     config.vault = *vault.meta();

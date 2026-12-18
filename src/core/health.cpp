@@ -1173,6 +1173,26 @@ std::string format_health_freshness(const HealthSnapshot& snapshot, double now_u
   return "Обновлено: " + when;
 }
 
+double health_last_success(const HealthSnapshot& snapshot) {
+  if (snapshot.checked_at > 0 && snapshot.error.empty() && snapshot.level != HealthLevel::Offline &&
+      snapshot.level != HealthLevel::Unsupported && health_has_readings(snapshot)) return snapshot.checked_at;
+  return snapshot.last_success_at;
+}
+
+bool health_data_stale(const HealthSnapshot& snapshot, int interval_sec, double now_unix) {
+  const auto last = health_last_success(snapshot);
+  if (now_unix <= 0) now_unix = unix_now();
+  return last > 0 && interval_sec > 0 && now_unix - last >= interval_sec;
+}
+
+std::string format_health_data_age(const HealthSnapshot& snapshot, int interval_sec) {
+  const auto last = health_last_success(snapshot);
+  const auto freshness = format_health_freshness(snapshot);
+  if (health_data_stale(snapshot, interval_sec)) return "Устарело · замер " + format_health_when(last);
+  if (last > 0 && last < snapshot.checked_at) return freshness + " · замер " + format_health_when(last);
+  return freshness;
+}
+
 std::string format_interval_label(int seconds) {
   seconds = clamp_int(seconds, kHealthIntervalMin, kHealthIntervalMax);
   if (seconds % 86400 == 0) {
@@ -1216,6 +1236,7 @@ HealthSnapshot snapshot_from_json(const json& raw, const std::string& id) {
   snap.reboot_required = raw.value("reboot_required", false);
   snap.rebooted = raw.value("rebooted", false);
   snap.checked_at = raw.value("checked_at", 0.0);
+  snap.last_success_at = raw.value("last_success_at", 0.0);
   if (raw.contains("failed_units") && raw["failed_units"].is_array()) {
     for (const auto& u : raw["failed_units"]) {
       if (!u.is_string()) continue;
@@ -1363,6 +1384,7 @@ json snapshot_to_json(const HealthSnapshot& snap) {
       {"top_mem", procs_json(snap.top_mem)},
       {"top_cpu", procs_json(snap.top_cpu)},
       {"checked_at", snap.checked_at},
+      {"last_success_at", snap.last_success_at},
       {"disks", std::move(disks)},
   };
 }
@@ -1396,6 +1418,11 @@ std::map<std::string, HealthCacheEntry> load_health_cache(const std::filesystem:
       }
       if (static_cast<int>(entry.history.size()) > kHealthHistoryMax) {
         entry.history.resize(static_cast<std::size_t>(kHealthHistoryMax));
+      }
+    }
+    if (health_last_success(entry.latest) <= 0) {
+      for (const auto& past : entry.history) {
+        entry.latest.last_success_at = std::max(entry.latest.last_success_at, health_last_success(past));
       }
     }
     out[entry.latest.server_id] = std::move(entry);

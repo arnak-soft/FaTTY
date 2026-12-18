@@ -37,23 +37,24 @@
 
 namespace fatty {
 
-FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string start_path, AppSettings* settings,
-                         std::function<void()> persist)
+FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string start_path, Config* config,
+                         std::function<bool()> persist)
     : wxPanel(parent),
       server_(server),
+      config_(config),
+      persist_(std::move(persist)),
       start_path_(std::move(start_path)) {
-  (void)settings;
-  (void)persist;
   SetName(L"card-page");
   path_ = new wxTextCtrl(this, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
   auto* up = make_button(this, L"Вверх", BtnIcon::ArrowUp);
+  auto* bookmarks = make_button(this, L"Закладки", BtnIcon::None);
   auto* mkdir = make_button(this, L"Новая папка", BtnIcon::FolderPlus);
   auto* upload_btn = make_button(this, L"Загрузить", BtnIcon::Upload);
   auto* download_btn = make_button(this, L"Скачать", BtnIcon::Download);
   auto* del = make_button(this, L"Удалить", BtnIcon::Trash);
   auto* stop = make_button(this, L"Стоп", BtnIcon::Stop);
   stop_btn_ = stop;
-  busy_disable_ = {up, mkdir, upload_btn, download_btn, del, path_};
+  busy_disable_ = {up, bookmarks, mkdir, upload_btn, download_btn, del, path_};
   auto* list_card = new RoundedCard(this);
   list_ = new wxListCtrl(list_card, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLC_REPORT | wxLC_SINGLE_SEL | wxBORDER_NONE);
   list_->AppendColumn(L"Имя", wxLIST_FORMAT_LEFT, FromDIP(280));
@@ -69,7 +70,8 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
   auto* top = new wxBoxSizer(wxHORIZONTAL);
   top->Add(path_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
   path_->SetMinSize(wxSize(-1, up->GetBestSize().GetHeight()));
-  top->Add(up, 0, wxALIGN_CENTER_VERTICAL);
+  top->Add(up, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 8);
+  top->Add(bookmarks, 0, wxALIGN_CENTER_VERTICAL);
   auto* connection_row = new wxBoxSizer(wxHORIZONTAL);
   connection_ = new wxStaticText(this, wxID_ANY, L"Подключение…", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
   reconnect_ = make_button(this, L"Подключиться снова", BtnIcon::Refresh);
@@ -92,14 +94,9 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
   SetSizer(root);
   apply_dark(this);
   up->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { go_up(); });
+  bookmarks->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { show_bookmarks(); });
   path_->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent&) {
-    if (busy_ || !connected_) return;
-    try {
-      session_->enter(std::string(path_->GetValue().utf8_string()));
-      refresh();
-    } catch (const std::exception& exc) {
-      show_error(exc.what(), session_->connection_lost());
-    }
+    enter_folder(std::string(path_->GetValue().utf8_string()));
   });
   list_->Bind(wxEVT_LIST_ITEM_ACTIVATED, [this](wxListEvent& e) {
     if (busy_ || !connected_) return;
@@ -110,12 +107,7 @@ FilesWindow::FilesWindow(wxWindow* parent, const Server& server, std::string sta
     }
     auto& ent = entries_[static_cast<std::size_t>(i - 1)];
     if (ent.is_dir) {
-      try {
-        session_->enter(ent.path);
-        refresh();
-      } catch (const std::exception& exc) {
-        show_error(exc.what(), session_->connection_lost());
-      }
+      enter_folder(ent.path);
     } else {
       // Двойной клик / Enter — только скачать; правка только из ПКМ.
       download_selected();
@@ -255,6 +247,68 @@ void FilesWindow::go_up() {
   }
 }
 
+void FilesWindow::enter_folder(const std::string& path) {
+  if (busy_ || !connected_) return;
+  try {
+    session_->enter(path);
+    refresh();
+  } catch (const std::exception& exc) {
+    show_error(exc.what(), session_->connection_lost());
+  }
+}
+
+void FilesWindow::show_bookmarks() {
+  const auto* server = config_->server_by_id(server_.id);
+  if (!connected_ || busy_ || !server) return;
+  const auto paths = server->sftp_bookmarks;
+  const auto current = session_->remote_cwd;
+  const bool saved = std::find(paths.begin(), paths.end(), current) != paths.end();
+  wxMenu menu;
+  menu.Append(1, saved ? L"Убрать текущую папку из закладок" : L"Добавить текущую папку");
+  menu.Bind(wxEVT_MENU, [this, current, paths, saved](wxCommandEvent&) mutable {
+    auto updated = paths;
+    if (saved) std::erase(updated, current);
+    else updated.push_back(current);
+    save_bookmarks(std::move(updated));
+  }, 1);
+  if (!paths.empty()) {
+    menu.Append(2, L"Удалить закладку…");
+    menu.Bind(wxEVT_MENU, [this, paths](wxCommandEvent&) {
+      wxArrayString choices;
+      for (const auto& path : paths) choices.Add(wxString::FromUTF8(path));
+      wxSingleChoiceDialog dialog(this, L"Выберите папку, чтобы убрать её из закладок.", L"Закладки", choices);
+      if (dialog.ShowModal() != wxID_OK || dialog.GetSelection() == wxNOT_FOUND) return;
+      auto updated = paths;
+      updated.erase(updated.begin() + dialog.GetSelection());
+      save_bookmarks(std::move(updated));
+    }, 2);
+    menu.AppendSeparator();
+    int id = 100;
+    for (const auto& path : paths) {
+      auto label = wxString::FromUTF8(path);
+      label.Replace(L"&", L"&&");
+      label.Replace(L"\t", L" ");
+      label.Replace(L"\n", L" ");
+      menu.Append(id, label);
+      menu.Bind(wxEVT_MENU, [this, path](wxCommandEvent&) { enter_folder(path); }, id++);
+    }
+  }
+  show_themed_menu(this, &menu);
+}
+
+void FilesWindow::save_bookmarks(std::vector<std::string> paths) {
+  auto* server = config_->server_by_id(server_.id);
+  if (!server) return;
+  std::swap(server->sftp_bookmarks, paths);
+  if (persist_()) {
+    status_->SetLabel(L"Закладки сохранены");
+    status_->UnsetToolTip();
+  } else {
+    std::swap(server->sftp_bookmarks, paths);
+    show_error("Не удалось сохранить закладки.", false);
+  }
+}
+
 RemoteEntry* FilesWindow::selected_file_entry() {
   long i = list_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
   if (i <= 0) return nullptr;
@@ -275,9 +329,13 @@ void FilesWindow::show_list_context_menu(long row) {
     menu.Append(2, L"Скачать");
     menu.AppendSeparator();
   }
+  menu.Append(4, L"Переименовать…");
   menu.Append(3, L"Удалить");
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { open_selected_for_edit(); }, 1);
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { download_selected(); }, 2);
+  menu.Bind(wxEVT_MENU, [this, entry = ent](wxCommandEvent&) {
+    rename_entry(entry, wxString::FromUTF8(entry.name));
+  }, 4);
   menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) {
     auto* file = selected_file_entry();
     RemoteEntry* ent_ptr = file;
@@ -297,6 +355,59 @@ void FilesWindow::show_list_context_menu(long row) {
     }
   }, 3);
   show_themed_menu(this, &menu);
+}
+
+void FilesWindow::rename_entry(const RemoteEntry& entry, const wxString& proposed) {
+  if (!connected_ || busy_) return;
+  wxTextEntryDialog dialog(this, L"Новое имя в текущей папке", L"Переименовать", proposed);
+  if (dialog.ShowModal() != wxID_OK) return;
+  auto name = std::string(dialog.GetValue().utf8_string());
+  if (name == entry.name) return;
+  set_busy(true);
+  stop_btn_->Disable();
+  status_->SetLabel(L"Переименование…");
+  const auto alive = alive_;
+  const auto session = session_;
+  std::thread([this, alive, session, entry, name = std::move(name)] {
+    std::string error;
+    bool conflict = false;
+    bool renamed = false;
+    std::vector<RemoteEntry> files;
+    try {
+      session->rename(entry, name);
+      renamed = true;
+      files = session->listdir();
+    } catch (const RemoteFileExists& exc) {
+      conflict = true;
+      error = exc.what();
+    } catch (const std::exception& exc) {
+      error = exc.what();
+    }
+    if (!alive->load()) return;
+    wxTheApp->CallAfter([this, alive, entry, name, error, conflict, renamed, files = std::move(files)]() mutable {
+      if (!alive->load()) return;
+      set_busy(false);
+      if (!error.empty()) {
+        show_error(renamed ? "Имя изменено. " + error : error, session_->connection_lost());
+        if (conflict && ask_confirm(this, L"Имя уже занято", wxString::FromUTF8(error),
+                                    L"Ввести другое имя", false)) {
+          rename_entry(entry, wxString::FromUTF8(name));
+        }
+        return;
+      }
+      entries_ = std::move(files);
+      render_files();
+      const auto item = std::find_if(entries_.begin(), entries_.end(), [&](const auto& file) { return file.name == name; });
+      if (item != entries_.end()) {
+        const auto row = static_cast<long>(std::distance(entries_.begin(), item)) + 1;
+        list_->SetItemState(row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
+                            wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+        list_->EnsureVisible(row);
+      }
+      status_->SetLabel(L"Переименовано в «" + wxString::FromUTF8(name) + L"»");
+      status_->UnsetToolTip();
+    });
+  }).detach();
 }
 
 void FilesWindow::open_selected_for_edit() {

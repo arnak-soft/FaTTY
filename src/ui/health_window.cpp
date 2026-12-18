@@ -327,6 +327,7 @@ class HostCard : public wxPanel {
     cpu_warn_ = st.health_cpu_warn;
     cpu_crit_ = st.health_cpu_crit;
     enabled_ = server.health_enabled;
+    interval_sec_ = st.health_interval_sec;
     ignore_ = server.health_ignore;
     trend_ = trend;
     ram_spark_ = std::move(ram_spark);
@@ -417,8 +418,9 @@ class HostCard : public wxPanel {
       gc.DrawText(draw, FromDIP(14), FromDIP(28));
     }
     gc.SetFont(Theme::ui_small());
-    gc.SetTextForeground(Theme::muted());
-    gc.DrawText(wxString::FromUTF8(format_health_freshness(snap_)), FromDIP(14), sz.y - FromDIP(20));
+    gc.SetTextForeground(enabled_ && health_data_stale(snap_, interval_sec_) ? Theme::warn() : Theme::muted());
+    gc.DrawText(wxString::FromUTF8(format_health_data_age(snap_, enabled_ ? interval_sec_ : 0)),
+                FromDIP(14), sz.y - FromDIP(20));
     if (!enabled_) {
       gc.DrawText(L"выключен", sz.x - FromDIP(80), FromDIP(10));
     }
@@ -479,6 +481,7 @@ class HostCard : public wxPanel {
   std::vector<double> disk_spark_;
   bool selected_ = false;
   bool enabled_ = true;
+  int interval_sec_ = 0;
   HealthAlertIgnore ignore_{};
   bool show_cpu_ = true;
   bool show_ram_ = true;
@@ -567,7 +570,7 @@ HealthWindow::HealthWindow(wxWindow* parent, HealthMonitor* monitor, Config* con
     freshness_->SetLabel(wxString::FromUTF8(server->username + "@" + server->host + ":" +
                                            std::to_string(server->port) + "  ·  " +
                                            health_level_label(snapshot.level) + "  ·  " +
-                                           format_health_freshness(snapshot)));
+                                           format_health_data_age(snapshot, server->health_enabled ? st.health_interval_sec : 0)));
   }, freshness_timer_.GetId());
   freshness_timer_.Start(30000);
 }
@@ -679,7 +682,8 @@ void HealthWindow::show_detail() {
   auto* sub = freshness_ = new wxStaticText(detail_, wxID_ANY, L"", wxDefaultPosition,
       wxDefaultSize, wxST_ELLIPSIZE_END);
   sub->SetLabel(wxString::FromUTF8(s->username + "@" + s->host + ":" + std::to_string(s->port) + "  ·  " +
-                                  health_level_label(snap.level) + "  ·  " + format_health_freshness(snap)));
+                                  health_level_label(snap.level) + "  ·  " +
+                                  format_health_data_age(snap, s->health_enabled ? st.health_interval_sec : 0)));
   sub->SetName(tone_name(snap.level));
   const auto th = thresholds_of(st);
   const auto why = health_alert_summary(snap, th, 6, s->health_ignore);

@@ -34,7 +34,7 @@ class BackupEngine {
   /// Установить/обновить cron-скрипт на исходном VPS (same_vps / other_vps).
   BackupRunResult install_cron(BackupJob& job, const Config& config, LogCb on_log = {});
   BackupRunResult uninstall_cron(BackupJob& job, const Config& config, LogCb on_log = {});
-  std::optional<CronRunRecord> read_cron_result(const BackupJob& job, const Config& config);
+  std::optional<CronRunRecord> read_cron_result(BackupJob& job, const Config& config);
 
  private:
   std::vector<BackupArchiveInfo> list_archives(const BackupJob& job, const Server* dest_server,

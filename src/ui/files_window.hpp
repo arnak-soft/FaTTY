@@ -22,8 +22,8 @@ class FileEditorDialog;
 /// Панель SFTP для одного VPS (встраивается; у каждого VPS своя).
 class FilesWindow : public wxPanel {
  public:
-  FilesWindow(wxWindow* parent, const Server& server, std::string start_path, AppSettings* settings = nullptr,
-              std::function<void()> persist = {});
+  FilesWindow(wxWindow* parent, const Server& server, std::string start_path, Config* config,
+              std::function<bool()> persist);
   ~FilesWindow() override;
   bool is_busy() const { return busy_.load(); }
   const std::string& server_id() const { return server_.id; }
@@ -33,6 +33,10 @@ class FilesWindow : public wxPanel {
   void refresh();
   void render_files();
   void go_up();
+  void enter_folder(const std::string& path);
+  void show_bookmarks();
+  void save_bookmarks(std::vector<std::string> paths);
+  void rename_entry(const RemoteEntry& entry, const wxString& proposed);
   void download_selected();
   void open_selected_for_edit();
   void save_edited_file(FileEditorDialog& editor, const std::string& name, std::string bytes,
@@ -47,6 +51,8 @@ class FilesWindow : public wxPanel {
   void set_busy(bool busy);
   RemoteEntry* selected_file_entry();
   Server server_;
+  Config* config_;
+  std::function<bool()> persist_;
   std::string start_path_;
   std::shared_ptr<SFTPSession> session_ = std::make_shared<SFTPSession>();
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);

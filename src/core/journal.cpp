@@ -51,6 +51,7 @@ std::optional<std::chrono::system_clock::time_point> parse_iso(const std::string
     return std::nullopt;
   }
   std::tm tm{};
+  tm.tm_isdst = -1;
   std::istringstream ss(raw);
   ss >> std::get_time(&tm, "%Y-%m-%dT%H:%M:%S");
   if (ss.fail()) {
@@ -239,6 +240,12 @@ std::string JournalEntry::target() const {
   return username + "@" + host + ":" + std::to_string(port);
 }
 
+std::optional<double> JournalEntry::started_unix() const {
+  const auto time = parse_iso(started_at);
+  if (!time) return std::nullopt;
+  return std::chrono::duration<double>(time->time_since_epoch()).count();
+}
+
 std::string JournalEntry::started_display() const {
   auto tp = parse_iso(started_at);
   if (!tp) {
@@ -319,25 +326,47 @@ std::string JournalEntry::last_run_label() const {
 }
 
 std::string JournalEntry::as_text() const {
+  return export_text(true, true, true);
+}
+
+std::string JournalEntry::export_text(bool show_command, bool show_address, bool show_output) const {
+  auto visible = [&](std::string value) {
+    auto hide = [&](const std::string& needle, const std::string& replacement) {
+      if (needle.empty()) return;
+      std::size_t pos = 0;
+      while ((pos = value.find(needle, pos)) != std::string::npos) {
+        value.replace(pos, needle.size(), replacement);
+        pos += replacement.size();
+      }
+    };
+    if (!show_command) hide(command, "[команда скрыта]");
+    if (!show_address) {
+      if (!host.empty()) {
+        hide(target(), "[адрес скрыт]");
+        hide(host, "[адрес скрыт]");
+      }
+    }
+    return value;
+  };
   std::ostringstream ss;
   ss << "Время: " << started_display() << "\n";
   ss << "Длительность: " << duration_display() << "\n";
-  ss << "VPS: " << server_name << "  (" << target() << ")\n";
+  ss << "VPS: " << visible(server_name);
+  if (show_address) ss << "  (" << visible(target()) << ")";
+  ss << "\n";
   ss << "Тип: " << kind_label(kind) << "\n";
-  ss << "Название: " << (title.empty() ? "—" : title) << "\n";
-  if (start_cwd) ss << "Каталог запуска: " << (start_cwd->empty() ? "~" : *start_cwd) << "\n";
-  if (!cwd.empty()) ss << "Каталог после запуска: " << cwd << "\n";
+  ss << "Название: " << (title.empty() ? "—" : visible(title)) << "\n";
+  if (start_cwd) ss << "Каталог запуска: " << (start_cwd->empty() ? "~" : visible(*start_cwd)) << "\n";
+  if (!cwd.empty()) ss << "Каталог после запуска: " << visible(cwd) << "\n";
   if (!remote_shell.empty()) ss << "Оболочка: " << remote_shell << "\n";
   std::string result = status_display();
   if (exit_code && status != "ok" && status != "failed") {
     result = status_label(status) + " (код " + std::to_string(*exit_code) + ")";
   }
   ss << "Результат: " << result << "\n";
-  if (!error.empty()) {
-    ss << "Ошибка: " << error << "\n";
-  }
-  ss << "Команда:\n" << (command.empty() ? "—" : command);
-  ss << "\n\nВывод:\n" << (output.empty() ? "—" : output);
+  if (show_output && !error.empty()) ss << "Ошибка: " << visible(error) << "\n";
+  if (show_command) ss << "Команда:\n" << (command.empty() ? "—" : visible(command));
+  if (show_output) ss << "\n\nВывод:\n" << (output.empty() ? "—" : visible(output));
   return ss.str();
 }
 

@@ -9,6 +9,7 @@
 #include <wx/panel.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
+#include <wx/timer.h>
 
 #include <atomic>
 #include <functional>
@@ -49,6 +50,7 @@ class BackupWindow : public wxPanel {
   void change_cron(const std::string& id, CronAction action);
   void erase_job(const std::string& id);
   void update_action_buttons();
+  void update_next_run();
   void apply_cron_result(const std::string& id, const CronRunRecord& run);
   BackupJob* selected_job();
   std::string default_source_server_id() const;
@@ -64,6 +66,8 @@ class BackupWindow : public wxPanel {
   wxListCtrl* list_{};
   wxTextCtrl* log_{};
   wxStaticText* hint_{};
+  wxStaticText* next_run_{};
+  wxTimer next_run_timer_;
   ThemedCheckBox* show_all_cb_{};
   RoundButton* run_btn_{};
   RoundButton* edit_btn_{};

@@ -529,6 +529,11 @@ BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* moni
   list_->AppendColumn(L"Последняя успешная копия", wxLIST_FORMAT_LEFT, FromDIP(185));
   list_->AppendColumn(L"Последний результат FaTTY", wxLIST_FORMAT_LEFT, FromDIP(180));
   root->Add(list_, 1, wxEXPAND | wxLEFT | wxRIGHT, 8);
+  next_run_ = new wxStaticText(this, wxID_ANY, L"");
+  root->Add(next_run_, 0, wxEXPAND | wxTOP | wxLEFT | wxRIGHT, 8);
+  next_run_timer_.SetOwner(this);
+  Bind(wxEVT_TIMER, [this](wxTimerEvent&) { if (IsShownOnScreen()) update_next_run(); }, next_run_timer_.GetId());
+  next_run_timer_.Start(30000);
 
   auto* buttons = new wxBoxSizer(wxHORIZONTAL);
   auto* add = make_button(this, L"Добавить", BtnIcon::Plus);
@@ -714,6 +719,7 @@ void BackupWindow::edit_selected() {
     wxMessageBox(L"Сначала снимите установленный cron.", L"Резервные копии", wxOK | wxICON_INFORMATION, this);
     return;
   }
+  if (job->cron_installed && copy.cron_interval_sec == 0) copy.cron_interval_sec = job->interval_sec;
   if (cron_retry_ && cron_retry_->first == job->id) {
     cron_retry_.reset();
     cron_retry_btn_->Hide();
@@ -806,6 +812,7 @@ void BackupWindow::update_action_buttons() {
   cron_result_hint_->Show(installed);
   cron_read_btn_->Show(installed);
   cron_read_btn_->Enable(ready && installed);
+  update_next_run();
   if (installed) {
     const auto checked = format_unix_local(job->last_cron_result_unix);
     cron_result_hint_->SetLabel(checked.empty() ? L"Результат серверного cron ещё не получен." :
@@ -817,6 +824,50 @@ void BackupWindow::update_action_buttons() {
   run_btn_->Enable(ready);
   cron_btn_->Enable(ready && job->dest_kind != BackupDestKind::LocalPc);
   uncron_btn_->Enable(ready && (job->cron_installed || job->schedule_mode == BackupScheduleMode::Cron));
+}
+
+void BackupWindow::update_next_run() {
+  const auto* job = selected_job();
+  wxString label;
+  if (job) {
+    const auto now = unix_now();
+    if (monitor_ && monitor_->running_job_id() == job->id) {
+      label = L"Задание выполняется";
+    } else if (job->cron_installed) {
+      const auto next = backup_next_cron_run(*job, now);
+      if (next > 0) {
+        const int offset = *job->cron_utc_offset_minutes;
+        const auto local_on_server = wxDateTime(static_cast<time_t>(next + offset * 60));
+        label = L"Ожидаемый запуск cron: " + local_on_server.Format(L"%d.%m.%Y %H:%M", wxDateTime::UTC) +
+                wxString::Format(L" · время VPS (UTC%c%02d:%02d)", offset < 0 ? L'-' : L'+',
+                                 std::abs(offset) / 60, std::abs(offset) % 60);
+      } else {
+        label = L"Cron: " + wxString::FromUTF8(cron_schedule_description(*job)) +
+                L" по времени VPS. Часовой пояс станет известен после проверки cron.";
+      }
+    } else if (job->schedule_mode == BackupScheduleMode::Cron) {
+      label = L"Следующий запуск: cron ещё не установлен";
+    } else if (!job->enabled) {
+      label = L"Следующий запуск: расписание выключено";
+    } else {
+      const auto next = backup_next_client_run(*job, now);
+      if (next <= now) {
+        label = L"Следующий запуск: как только FaTTY сможет запустить задание";
+      } else {
+        const auto local = wxDateTime(static_cast<time_t>(next));
+        label = L"Следующий запуск: " + local.Format(L"%d.%m.%Y %H:%M") + L" · время компьютера";
+        const auto zone = local.Format(L"%z");
+        if (parse_cron_utc_offset(std::string(zone.utf8_string()))) {
+          label += L" (UTC" + zone.Left(3) + L":" + zone.Right(2) + L")";
+        }
+      }
+    }
+  }
+  if (next_run_->GetLabel() != label) next_run_->SetLabel(label);
+  if (next_run_->IsShown() != !label.empty()) {
+    next_run_->Show(!label.empty());
+    Layout();
+  }
 }
 
 void BackupWindow::apply_cron_result(const std::string& id, const CronRunRecord& run) {
@@ -923,6 +974,11 @@ void BackupWindow::change_cron(const std::string& id, CronAction action) {
           return;
         }
         if (action == CronAction::ReadResult) {
+          if (auto* saved = config_->backup_job_by_id(id);
+              saved && saved->cron_utc_offset_minutes != copy.cron_utc_offset_minutes) {
+            saved->cron_utc_offset_minutes = copy.cron_utc_offset_minutes;
+            if (persist_) persist_();
+          }
           if (record) {
             apply_cron_result(id, *record);
           } else {
@@ -937,6 +993,8 @@ void BackupWindow::change_cron(const std::string& id, CronAction action) {
           erase_job(id);
         } else if (auto* saved = config_->backup_job_by_id(id)) {
           saved->cron_installed = copy.cron_installed;
+          saved->cron_interval_sec = copy.cron_interval_sec;
+          saved->cron_utc_offset_minutes = copy.cron_utc_offset_minutes;
           saved->schedule_mode = copy.schedule_mode;
           if (persist_) persist_();
           rebuild_list();

@@ -63,6 +63,7 @@ class SFTPSession {
   void go_up();
   void mkdir(const std::string& name);
   void remove(const RemoteEntry& entry);
+  void rename(const RemoteEntry& entry, const std::string& new_name);
   bool exists(const std::string& name);
   void upload(const std::filesystem::path& local, const std::string& remote_name, ProgressCb on_progress,
               bool replace = true);

@@ -17,6 +17,10 @@ void test_health() {
   freshness.level = HealthLevel::Offline;
   expect(format_health_freshness(freshness, 1000) == "Последняя проверка не удалась · 3 мин назад",
          "failed health check does not imply fresh metrics");
+  freshness.last_success_at = 500;
+  expect(!health_data_stale(freshness, 500, 999) && health_data_stale(freshness, 500, 1000),
+         "health expires from the last successful measurement even after a later failure");
+  expect(!health_data_stale(HealthSnapshot{}, 500, 1000), "unknown health has no stale measurement");
   const char* sample = R"(
 Welcome to Ubuntu 22.04
 FATTYHEALTH v1

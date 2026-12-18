@@ -5,7 +5,9 @@
 
 #include <wx/frame.h>
 #include <wx/choice.h>
+#include <wx/datectrl.h>
 #include <wx/listctrl.h>
+#include <wx/stattext.h>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -25,6 +27,9 @@ class JournalWindow : public wxFrame {
   bool select_entry(const std::string& id);
   void reload_preserving_selection();
   void delete_selected();
+  void export_entries();
+  void update_selection();
+  std::vector<long> selected_rows() const;
   std::shared_ptr<Journal> journal_;
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   std::function<void(const JournalEntry&)> on_rerun_;
@@ -34,6 +39,15 @@ class JournalWindow : public wxFrame {
   wxTextCtrl* filter_{};
   wxChoice* servers_filter_{};
   wxChoice* results_filter_{};
+  wxChoice* period_{};
+  wxDatePickerCtrl* from_{};
+  wxDatePickerCtrl* to_{};
+  wxSizer* dates_{};
+  wxStaticText* period_hint_{};
+  wxWindow* rerun_{};
+  wxWindow* copy_{};
+  wxWindow* delete_{};
+  wxWindow* save_{};
   std::vector<std::string> server_keys_;
   int listener_id_ = 0;
 };

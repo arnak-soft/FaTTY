@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <nlohmann/json_fwd.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -49,6 +51,7 @@ struct Server {
   bool archived = false;
   /// Каталог по умолчанию для вкладки «Общее» (команды без группы).
   std::string general_working_dir;
+  std::vector<std::string> sftp_bookmarks;
   /// Параметры деплоя для пресетов (пусто → `kDefault*`).
   std::string app_dir;
   std::string git_branch;
@@ -57,6 +60,8 @@ struct Server {
   static Server make_new();
   Server duplicate(const std::string& new_name) const;
 };
+
+std::vector<std::string> parse_sftp_bookmarks(const nlohmann::json& bookmarks);
 
 /// Готовая пара акцента: насыщенный для тёмной темы, более глубокий — для светлой.
 struct ServerUiColourPair {
@@ -160,6 +165,8 @@ struct BackupJob {
   BackupScheduleMode schedule_mode = BackupScheduleMode::Client;
   int interval_sec = 86400;
   bool cron_installed = false;
+  std::optional<int> cron_utc_offset_minutes;
+  int cron_interval_sec = 0;
   double last_cron_result_unix = 0;
 
   std::int64_t max_total_bytes = 120LL * 1024 * 1024 * 1024;
@@ -333,6 +340,7 @@ std::string command_display_folder(const Config& config, const Command& command)
 
 Config load_config();
 Config load_config_from(const std::filesystem::path& path);
+std::string describe_profile_changes(const Config& current, const Config& restored);
 void unlock_secrets(Config& config, const SessionVault& vault);
 void save_config(Config& config, SessionVault& vault);
 void save_config_to(Config& config, SessionVault& vault, const std::filesystem::path& path);

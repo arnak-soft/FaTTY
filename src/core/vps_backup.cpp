@@ -63,6 +63,8 @@ BackupJob BackupJob::duplicate(const std::string& new_name) const {
   j.id = new_uuid();
   if (!new_name.empty()) j.name = new_name;
   j.cron_installed = false;
+  j.cron_interval_sec = 0;
+  j.cron_utc_offset_minutes.reset();
   j.last_cron_result_unix = 0;
   j.last_run_unix = 0;
   j.last_status.clear();
@@ -322,8 +324,11 @@ BackupValidation validate_backup_job(const BackupJob& job_in, const Config& conf
 bool backup_job_is_due(const BackupJob& job, double now_unix) {
   if (!job.enabled) return false;
   if (job.schedule_mode != BackupScheduleMode::Client) return false;
-  if (job.last_run_unix <= 0) return true;
-  return now_unix >= job.last_run_unix + static_cast<double>(job.interval_sec);
+  return now_unix >= backup_next_client_run(job, now_unix);
+}
+
+double backup_next_client_run(const BackupJob& job, double now_unix) {
+  return job.last_run_unix <= 0 ? now_unix : job.last_run_unix + job.interval_sec;
 }
 
 std::string backup_job_short_id(std::string_view job_id) {
@@ -568,9 +573,53 @@ std::string cron_script_remote_path(const BackupJob& job) {
   return std::string("~/") + kBackupCronDirRel + "/" + backup_job_short_id(job.id) + ".sh";
 }
 
+namespace {
+
+int cron_interval_hours(int interval_sec) {
+  return std::max(1, interval_sec / 3600);
+}
+
+int installed_cron_hours(const BackupJob& job) {
+  return cron_interval_hours(job.cron_interval_sec > 0 ? job.cron_interval_sec : job.interval_sec);
+}
+
+}  // namespace
+
+std::optional<int> parse_cron_utc_offset(std::string_view text) {
+  if (text.size() != 5 || (text.front() != '+' && text.front() != '-')) return std::nullopt;
+  for (char ch : text.substr(1)) {
+    if (ch < '0' || ch > '9') return std::nullopt;
+  }
+  const int hours = (text[1] - '0') * 10 + (text[2] - '0');
+  const int minutes = (text[3] - '0') * 10 + (text[4] - '0');
+  if (minutes >= 60 || hours * 60 + minutes > 14 * 60) return std::nullopt;
+  return (text.front() == '-' ? -1 : 1) * (hours * 60 + minutes);
+}
+
+double backup_next_cron_run(const BackupJob& job, double now_unix) {
+  if (!job.cron_installed || !job.cron_utc_offset_minutes) return 0;
+  const int offset = *job.cron_utc_offset_minutes * 60;
+  const auto local_now = now_unix + offset;
+  const auto midnight = std::floor(local_now / 86400) * 86400;
+  const int interval = installed_cron_hours(job);
+  const int first_hour = interval >= 24 ? kCronHour : 0;
+  for (int hour = first_hour; hour < 24; hour += interval) {
+    const auto candidate = midnight + hour * 3600 + kCronMinute * 60;
+    if (candidate > local_now) return candidate - offset;
+  }
+  return midnight + 86400 + first_hour * 3600 + kCronMinute * 60 - offset;
+}
+
+std::string cron_schedule_description(const BackupJob& job) {
+  const int interval = installed_cron_hours(job);
+  if (interval >= 24) return "ежедневно в 03:15";
+  return "в " + std::to_string(kCronMinute) +
+         "-ю минуту по правилу cron */" + std::to_string(interval);
+}
+
 std::string cron_entry_line(const BackupJob& job, int hour, int minute) {
   // Approximate daily-ish from interval; for client we don't use this.
-  int interval_h = std::max(1, job.interval_sec / 3600);
+  const int interval_h = cron_interval_hours(job.interval_sec);
   std::ostringstream ss;
   if (interval_h >= 24) {
     ss << minute << " " << hour << " * * * ";

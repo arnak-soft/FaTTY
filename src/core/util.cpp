@@ -156,11 +156,15 @@ void atomic_write_text(const std::filesystem::path& path, std::string_view text)
   if (!parent.empty()) {
     std::filesystem::create_directories(parent);
   }
-  auto tmp = temp_beside(path, path.stem().string() + "-");
+  auto tmp = temp_beside(path, ".fatty-");
+  const auto display = [](const std::filesystem::path& file) {
+    const auto utf8 = file.u8string();
+    return std::string(utf8.begin(), utf8.end());
+  };
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out) {
-      throw std::runtime_error("Не удалось создать временный файл: " + tmp.string());
+      throw std::runtime_error("Не удалось создать временный файл: " + display(tmp));
     }
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     if (!text.empty() && text.back() != '\n') {
@@ -170,14 +174,14 @@ void atomic_write_text(const std::filesystem::path& path, std::string_view text)
     if (!out) {
       std::error_code cleanup_error;
       std::filesystem::remove(tmp, cleanup_error);
-      throw std::runtime_error("Не удалось полностью записать файл: " + path.string());
+      throw std::runtime_error("Не удалось полностью записать файл: " + display(path));
     }
   }
   std::error_code ec;
   std::filesystem::rename(tmp, path, ec);
   if (ec) {
     std::filesystem::remove(tmp);
-    throw std::runtime_error("Не удалось сохранить файл: " + path.string());
+    throw std::runtime_error("Не удалось сохранить файл: " + display(path));
   }
 }
 

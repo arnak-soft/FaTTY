@@ -366,6 +366,29 @@ class TransferProgress {
 
 }  // namespace
 
+void SFTPSession::rename(const RemoteEntry& entry, const std::string& new_name) {
+  if (new_name.empty() || new_name == "." || new_name == ".." ||
+      new_name.find('/') != std::string::npos || new_name.find('\0') != std::string::npos) {
+    throw SFTPError("Укажите новое имя без пути.");
+  }
+  if (new_name == entry.name) return;
+  std::lock_guard lock(mutex_);
+  auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);
+  if (!sftp) throw SFTPError("SFTP-сессия закрыта");
+  const auto from = posix_join(remote_cwd, entry.name);
+  const auto to = posix_join(remote_cwd, new_name);
+  LIBSSH2_SFTP_ATTRIBUTES attrs{};
+  if (!remote_file_info(sftp, to, attrs)) {
+    const auto rc = libssh2_sftp_rename_ex(sftp, from.c_str(), static_cast<unsigned>(from.size()),
+                                           to.c_str(), static_cast<unsigned>(to.size()), 0);
+    if (rc == 0) return;
+    if (libssh2_sftp_last_error(sftp) != LIBSSH2_FX_FILE_ALREADY_EXISTS && !remote_file_info(sftp, to, attrs)) {
+      throw SFTPError("Не удалось переименовать «" + entry.name + "».");
+    }
+  }
+  throw RemoteFileExists("Имя «" + new_name + "» уже занято в этой папке.");
+}
+
 bool SFTPSession::exists(const std::string& name) {
   std::lock_guard lock(mutex_);
   auto* sftp = static_cast<LIBSSH2_SFTP*>(sftp_);

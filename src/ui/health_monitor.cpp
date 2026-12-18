@@ -283,6 +283,7 @@ void HealthMonitor::store_snapshot(HealthSnapshot snap, bool persist_now) {
     std::lock_guard lock(mutex_);
     auto& entry = entries_[snap.server_id];
     HealthSnapshot prior = entry.latest;
+    snap.last_success_at = std::max(health_last_success(snap), health_last_success(prior));
     prior.checking = false;
     snap.rebooted = false;
     snap.net_err_delta = -1;

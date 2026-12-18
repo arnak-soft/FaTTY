@@ -460,8 +460,10 @@ BackupRunResult BackupEngine::install_cron(BackupJob& job, const Config& config,
     const auto soft = cron_script_remote_path(job);
     auto pos = entry_line.find(soft);
     if (pos != std::string::npos) entry_line.replace(pos, soft.size(), shlex_quote(remote_script));
-    run_ssh(*source, "set -e; chmod 700 -- " + shlex_quote(remote_script) + "; " +
-                    update_crontab(tag, entry_line), 60, on_log);
+    const auto clock = run_ssh(*source, "set -e; chmod 700 -- " + shlex_quote(remote_script) + "; " +
+                               update_crontab(tag, entry_line) + " date +%z || :", 60, {});
+    job.cron_utc_offset_minutes = parse_cron_utc_offset(trim(last_non_empty_line(clock)));
+    job.cron_interval_sec = job.interval_sec;
     job.cron_installed = true;
     job.schedule_mode = BackupScheduleMode::Cron;
     result.ok = true;
@@ -475,16 +477,27 @@ BackupRunResult BackupEngine::install_cron(BackupJob& job, const Config& config,
   return result;
 }
 
-std::optional<CronRunRecord> BackupEngine::read_cron_result(const BackupJob& job, const Config& config) {
+std::optional<CronRunRecord> BackupEngine::read_cron_result(BackupJob& job, const Config& config) {
   const auto* server = config.server_by_id(job.source_server_id);
   if (!server) throw SSHError("Исходный VPS не найден");
-  SFTPSession sftp;
-  sftp.connect(*server);
-  const auto name = cron_result_remote_name(job);
-  if (!sftp.exists(name)) return {};
-  const auto data = sftp.read_file(name, -1);
-  auto run = parse_cron_result(data.data, job.id);
-  if (!run) throw SFTPError("Не удалось прочитать результат cron: неизвестный формат.");
+  std::optional<CronRunRecord> run;
+  {
+    SFTPSession sftp;
+    sftp.connect(*server);
+    const auto name = cron_result_remote_name(job);
+    if (sftp.exists(name)) {
+      run = parse_cron_result(sftp.read_file(name, -1).data, job.id);
+      if (!run) throw SFTPError("Не удалось прочитать результат cron: неизвестный формат.");
+    }
+  }
+  try {
+    const auto clock = run_ssh(*server, "date +%z", 10, {});
+    if (const auto offset = parse_cron_utc_offset(trim(last_non_empty_line(clock)))) {
+      job.cron_utc_offset_minutes = offset;
+    }
+  } catch (const std::exception&) {
+    // The result file remains available when the server clock cannot be read.
+  }
   return run;
 }
 
@@ -502,6 +515,8 @@ BackupRunResult BackupEngine::uninstall_cron(BackupJob& job, const Config& confi
     const auto script = std::string("\"$HOME\"/") + shlex_quote(std::string(kBackupCronDirRel) + "/" + filename);
     run_ssh(*source, update_crontab(tag) + "rm -f -- " + script, 60, on_log);
     job.cron_installed = false;
+    job.cron_interval_sec = 0;
+    job.cron_utc_offset_minutes.reset();
     job.schedule_mode = BackupScheduleMode::Client;
     result.ok = true;
     result.status = "ok";

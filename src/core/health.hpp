@@ -154,6 +154,7 @@ struct HealthSnapshot {
   std::vector<HealthProc> top_cpu;
   std::vector<HealthDisk> disks;
   double checked_at = 0;
+  double last_success_at = 0;
 };
 
 struct HealthCacheEntry {
@@ -225,6 +226,9 @@ std::string format_signed_pct(double delta_pct);
 std::string format_uptime_sec(double seconds);
 std::string format_health_when(double unix_ts, double now_unix = 0);
 std::string format_health_freshness(const HealthSnapshot& snapshot, double now_unix = 0);
+double health_last_success(const HealthSnapshot& snapshot);
+bool health_data_stale(const HealthSnapshot& snapshot, int interval_sec, double now_unix = 0);
+std::string format_health_data_age(const HealthSnapshot& snapshot, int interval_sec);
 std::string format_health_span(double older_ts, double newer_ts);
 std::string format_interval_label(int seconds);
 

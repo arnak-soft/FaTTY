@@ -36,6 +36,19 @@ void test_journal() {
   const auto recorded = journal.load().front();
   expect(recorded.start_cwd.has_value() && recorded.start_cwd->empty() && recorded.remote_shell == "sh",
          "journal distinguishes the home directory from a legacy missing start directory");
+  expect(recorded.started_unix().has_value() && !JournalEntry{}.started_unix(), "journal dates distinguish unknown values");
+  JournalEntry share = recorded;
+  share.host = "host.example.test";
+  share.command = "sample command";
+  share.output = "command sample command on host.example.test";
+  const auto filtered = share.export_text(false, false, true);
+  expect(filtered.find(share.command) == std::string::npos && filtered.find(share.host) == std::string::npos &&
+         filtered.find("Вывод") != std::string::npos, "selected exports hide commands and known VPS addresses");
+  expect(share.export_text(true, true, false).find(share.output) == std::string::npos,
+         "selected exports can omit output and errors");
+  const auto export_path = dir / std::filesystem::path(u8"журнал.txt");
+  atomic_write_text(export_path, filtered);
+  expect(read_text_file(export_path) == filtered + "\n", "export can save the preview to a Unicode path");
   JournalEntry failed;
   failed.status = "failed";
   failed.exit_code = 9;
