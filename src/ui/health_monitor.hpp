@@ -23,7 +23,7 @@ class HealthMonitor : public wxEvtHandler {
   struct Deps {
     std::function<std::vector<Server>()> servers;
     std::function<AppSettings()> settings;
-    std::function<std::string()> busy_server_id;
+    std::function<bool(const std::string&)> server_busy;
     std::shared_ptr<std::atomic<bool>> alive;
     std::function<void()> on_change;
     /// Смена заметного статуса (средне / высокое / нет связи / восстановление).

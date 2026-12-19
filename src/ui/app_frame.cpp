@@ -1,4 +1,4 @@
-﻿#include "ui/app_frame.hpp"
+#include "ui/app_frame.hpp"
 
 #include "app/quirks.hpp"
 #include "app/single_instance.hpp"
@@ -49,6 +49,7 @@
 #include <wx/panel.h>
 #include <wx/window.h>
 #include <wx/sizer.h>
+#include <wx/scrolwin.h>
 #include <wx/statbox.h>
 #include <wx/stattext.h>
 #include <wx/textdlg.h>
@@ -250,16 +251,26 @@ HealthThresholds health_thresholds_of(const AppSettings& st) {
 }  // namespace
 
 AppFrame::AppFrame(Config config, SessionVault vault)
-    : wxFrame(nullptr, wxID_ANY, wxString::FromUTF8(std::string(kAppName) + " " + resolve_version()),
-              wxDefaultPosition, wxDefaultSize),
-      config_(std::move(config)),
-      vault_(std::move(vault)),
-      journal_(std::make_shared<Journal>(journal_path(), config_.settings.journal_max_entries)),
-      backup_journal_(std::make_shared<BackupJournal>(backup_journal_path())) {
-  set_icon(this);
-  SetMinSize(FromDIP(wxSize(860, 560)));
-  SetSize(FromDIP(wxSize(1100, 720)));
-  Centre();
+    : AppFrame(std::make_shared<Profile>(Profile{std::move(config), std::move(vault)}), nullptr, nullptr) {}
+
+AppFrame::AppFrame(std::shared_ptr<Profile> profile, AppFrame* owner, wxWindow* host)
+    : wxFrame(owner, wxID_ANY, wxString::FromUTF8(std::string(kAppName) + " " + resolve_version()),
+              wxDefaultPosition, wxDefaultSize, owner ? wxFRAME_NO_TASKBAR : wxDEFAULT_FRAME_STYLE),
+      profile_(std::move(profile)),
+      owner_(owner),
+      workspace_host_(host),
+      config_(profile_->config),
+      vault_(profile_->vault),
+      journal_(owner ? owner->journal_ : std::make_shared<Journal>(journal_path(), config_.settings.journal_max_entries)),
+      backup_journal_(owner ? owner->backup_journal_ : std::make_shared<BackupJournal>(backup_journal_path())) {
+  if (!owner_) {
+    set_icon(this);
+    SetMinSize(FromDIP(wxSize(860, 560)));
+    SetSize(FromDIP(wxSize(1100, 720)));
+    Centre();
+    workspace_server_id_ = config_.settings.last_server_id;
+    workspace_command_id_ = config_.settings.last_command_id;
+  }
   {
     auto snap = journal_->stats_snapshot();
     command_stats_ = std::move(snap.commands);
@@ -277,17 +288,31 @@ AppFrame::AppFrame(Config config, SessionVault vault)
       bundle_stats_ = std::move(snap.bundles);
       const bool reorder = config_.settings.sort_servers_by_usage && server_usage_ != snap.server_usage;
       server_usage_ = std::move(snap.server_usage);
-      if (reorder) refresh_servers();
+      if (reorder) refresh_servers(workspace_server_id_);
       else refresh_commands();
       for (auto& [id, win] : bundle_steps_windows_) {
         if (win) win->refresh();
       }
     });
   });
-  build_menu();
+  if (!owner_) build_menu();
   set_mono_point_size(config_.settings.terminal_font_pt);
   build_ui();
   init_run_controllers();
+  if (owner_) {
+    health_ = owner_->health_;
+    backups_ = owner_->backups_;
+    const auto* main_server = owner_->selected_server();
+    const auto candidate = std::find_if(config_.servers.begin(), config_.servers.end(), [main_server](const Server& server) {
+      return !server.archived && (!main_server || server.id != main_server->id);
+    });
+    apply_theme(workspace_panel_);
+    refresh_servers(candidate != config_.servers.end() ? candidate->id : std::string{});
+    set_compact_workspace(true);
+    restoring_ = false;
+    set_workspace_mode(WorkspaceMode::Health, false);
+    return;
+  }
   init_health_monitor();
   init_backup_monitor();
   if (!config_.settings.window_geometry.empty() && geometry_on_screen(config_.settings.window_geometry)) {
@@ -307,7 +332,7 @@ AppFrame::AppFrame(Config config, SessionVault vault)
   });
   apply_dark(this);
   register_window(GetHWND());
-  refresh_servers(config_.settings.last_server_id);
+  refresh_servers(workspace_server_id_);
   Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
     if (e.CanVeto() && !closing_for_install_) {
       if (backup_maintenance_busy()) {
@@ -315,7 +340,7 @@ AppFrame::AppFrame(Config config, SessionVault vault)
         e.Veto();
         return;
       }
-      if (busy_) {
+      if (is_busy()) {
         if (!ask_confirm(this, L"Выход", L"Команда ещё выполняется. Выйти?", L"Выйти", false)) {
           e.Veto();
           return;
@@ -334,97 +359,14 @@ AppFrame::AppFrame(Config config, SessionVault vault)
       e.Veto();
       return;
     }
-    if (busy_ && session_) session_->cancel();
-    if (bundle_run_) bundle_run_->cancel();
-    if (runs_) runs_->clear_run_queue();
-    if (health_) health_->stop();
-    stop_all_shells();
-    // Закрытие подтверждено: гасим живой-токен, чтобы фоновые задачи не трогали окно.
-    alive_->store(false);
-    busy_timer_.Stop();
-    result_fade_timer_.Stop();
-    // Даём потоку команды доработать (он уже получил cancel): цикл опрашивает
-    // флаг каждые 40 мс, поэтому ожидание короткое. Потолок — чтобы зависшая
-    // сеть не заблокировала выход насовсем.
-    for (int waited = 0; worker_running_->load() && waited < 3000; waited += 20) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
+    if (second_workspace_) second_workspace_->stop_workspace();
+    stop_workspace();
     for (int waited = 0; health_ && health_->worker_busy() && waited < 3000; waited += 20) {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     e.Skip();
   });
-  Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
-    if (auto* focus = wxWindow::FindFocus()) {
-      if (auto* tlw = wxGetTopLevelParent(focus); tlw && tlw != this) {
-        e.Skip();
-        return;
-      }
-      if (terminal_ && (focus == terminal_ || terminal_->IsDescendant(focus))) {
-        e.Skip();
-        return;
-      }
-    }
-    if (e.GetKeyCode() == WXK_F5) {
-      if (workspace_mode_ == WorkspaceMode::Commands) request_saved_runs();
-      else e.Skip();
-      return;
-    }
-    if (e.GetKeyCode() == WXK_F2) {
-      if (workspace_mode_ != WorkspaceMode::Commands) {
-        e.Skip();
-        return;
-      }
-      if (auto* c = selected_command()) {
-        CommandDialog dlg(this, *c, config_, wxString::FromUTF8("Команда: " + c->name));
-        dlg.setup_layout(&config_.settings, "command", true, [this] { persist(); });
-        if (dlg.ShowModal() == wxID_OK && dlg.accepted) {
-          *config_.command_by_id(c->id) = dlg.result;
-          config_.settings.last_group_by_server[dlg.result.server_id] = dlg.result.group_id;
-          persist();
-          refresh_servers(dlg.result.server_id);
-        }
-      }
-      return;
-    }
-    if (e.GetKeyCode() == WXK_F1) {
-      show_help();
-      return;
-    }
-    if (e.ControlDown() && (e.GetKeyCode() == 'J' || e.GetKeyCode() == 'j')) {
-      show_journal();
-      return;
-    }
-    if (e.ControlDown() && !e.AltDown() && !e.ShiftDown() && (e.GetKeyCode() == 'H' || e.GetKeyCode() == 'h')) {
-      set_workspace_mode(WorkspaceMode::Health);
-      return;
-    }
-    if (e.ControlDown() && !e.AltDown() && !e.ShiftDown() && (e.GetKeyCode() == 'B' || e.GetKeyCode() == 'b')) {
-      set_workspace_mode(WorkspaceMode::Backup);
-      return;
-    }
-    if (e.ControlDown() && e.GetKeyCode() == ',') {
-      open_settings();
-      return;
-    }
-    if (e.ControlDown() && !e.AltDown() && !e.ShiftDown() &&
-        (e.GetKeyCode() == WXK_UP || e.GetKeyCode() == WXK_NUMPAD_UP || e.GetKeyCode() == WXK_DOWN ||
-         e.GetKeyCode() == WXK_NUMPAD_DOWN)) {
-      if (auto* focus = wxWindow::FindFocus()) {
-        const int delta =
-            (e.GetKeyCode() == WXK_UP || e.GetKeyCode() == WXK_NUMPAD_UP) ? -1 : 1;
-        if (commands_ && (focus == commands_ || commands_->IsDescendant(focus))) {
-          move_selected_command(delta);
-          return;
-        }
-        if (servers_ && (focus == servers_ || servers_->IsDescendant(focus))) {
-          move_selected_server(delta);
-          return;
-        }
-      }
-    }
-    e.Skip();
-  });
+  Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) { focused_workspace()->handle_workspace_key(e); });
   CallAfter([this] {
     if (config_.settings.window_state == "zoomed") Maximize();
     if (config_.settings.sash_pos > 0) hsplit_->SetSashPosition(config_.settings.sash_pos);
@@ -444,6 +386,122 @@ AppFrame::AppFrame(Config config, SessionVault vault)
     }
   });
   maybe_run_backup();
+}
+
+AppFrame::~AppFrame() {
+  stop_workspace();
+  second_workspace_.reset();
+  if (workspace_host_ && workspace_panel_) {
+    if (auto* sizer = workspace_panel_->GetContainingSizer()) sizer->Detach(workspace_panel_);
+    delete workspace_panel_;
+  }
+}
+
+void AppFrame::stop_workspace() {
+  if (!alive_->load()) return;
+  if (session_) session_->cancel();
+  if (bundle_run_) bundle_run_->cancel();
+  if (runs_) runs_->clear_run_queue();
+  alive_->store(false);
+  if (!owner_) {
+    if (health_) health_->stop();
+    if (backups_) backups_->stop();
+  }
+  stop_all_shells();
+  busy_timer_.Stop();
+  result_fade_timer_.Stop();
+  for (int waited = 0; worker_running_->load() && waited < 3000; waited += 20) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
+bool AppFrame::is_busy() const {
+  return busy_ || (second_workspace_ && second_workspace_->busy_);
+}
+
+bool AppFrame::server_busy(const std::string& id) const {
+  return !id.empty() && (busy_server_id_ == id || (second_workspace_ && second_workspace_->busy_server_id_ == id));
+}
+
+AppFrame* AppFrame::focused_workspace() {
+  auto* focus = wxWindow::FindFocus();
+  if (focus && second_workspace_ && desk_split_->IsSplit() &&
+      second_workspace_->workspace_panel_->IsDescendant(focus)) {
+    return second_workspace_.get();
+  }
+  return this;
+}
+
+void AppFrame::handle_workspace_key(wxKeyEvent& e) {
+  if (auto* focus = wxWindow::FindFocus()) {
+    if (auto* tlw = wxGetTopLevelParent(focus); tlw && tlw != (owner_ ? owner_ : this)) {
+      e.Skip();
+      return;
+    }
+    if (terminal_ && (focus == terminal_ || terminal_->IsDescendant(focus))) {
+      e.Skip();
+      return;
+    }
+  }
+  if (e.GetKeyCode() == WXK_F5) {
+    if (workspace_mode_ == WorkspaceMode::Commands) request_saved_runs();
+    else e.Skip();
+    return;
+  }
+  if (e.GetKeyCode() == WXK_F2) {
+    if (workspace_mode_ != WorkspaceMode::Commands) {
+      e.Skip();
+      return;
+    }
+    if (auto* c = selected_command()) {
+      CommandDialog dlg(this, *c, config_, wxString::FromUTF8("Команда: " + c->name));
+      dlg.setup_layout(&config_.settings, "command", true, [this] { persist(); });
+      if (dlg.ShowModal() == wxID_OK && dlg.accepted) {
+        *config_.command_by_id(c->id) = dlg.result;
+        config_.settings.last_group_by_server[dlg.result.server_id] = dlg.result.group_id;
+        persist();
+        refresh_servers(dlg.result.server_id);
+      }
+    }
+    return;
+  }
+  if (e.GetKeyCode() == WXK_F1) {
+    show_help();
+    return;
+  }
+  if (e.ControlDown() && (e.GetKeyCode() == 'J' || e.GetKeyCode() == 'j')) {
+    show_journal();
+    return;
+  }
+  if (e.ControlDown() && !e.AltDown() && !e.ShiftDown() && (e.GetKeyCode() == 'H' || e.GetKeyCode() == 'h')) {
+    set_workspace_mode(WorkspaceMode::Health);
+    return;
+  }
+  if (e.ControlDown() && !e.AltDown() && !e.ShiftDown() && (e.GetKeyCode() == 'B' || e.GetKeyCode() == 'b')) {
+    set_workspace_mode(WorkspaceMode::Backup);
+    return;
+  }
+  if (e.ControlDown() && e.GetKeyCode() == ',') {
+    (owner_ ? owner_ : this)->open_settings();
+    return;
+  }
+  if (e.ControlDown() && !e.AltDown() && !e.ShiftDown() &&
+      (e.GetKeyCode() == WXK_UP || e.GetKeyCode() == WXK_NUMPAD_UP || e.GetKeyCode() == WXK_DOWN ||
+       e.GetKeyCode() == WXK_NUMPAD_DOWN)) {
+    if (auto* focus = wxWindow::FindFocus()) {
+      const int delta =
+          (e.GetKeyCode() == WXK_UP || e.GetKeyCode() == WXK_NUMPAD_UP) ? -1 : 1;
+      if (commands_ && (focus == commands_ || commands_->IsDescendant(focus))) {
+        move_selected_command(delta);
+        return;
+      }
+      if (servers_ && (focus == servers_ || servers_->IsDescendant(focus))) {
+        move_selected_server(delta);
+        return;
+      }
+    }
+  }
+  e.Skip();
 }
 
 void AppFrame::build_menu() {
@@ -478,8 +536,8 @@ void AppFrame::build_menu() {
   menu_bar_->AddMenu(L"Справка", help);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { open_directory(app_dir()); }, 1001);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { show_journal(); }, 1002);
-  Bind(wxEVT_MENU, [this](wxCommandEvent&) { set_workspace_mode(WorkspaceMode::Health); }, 1005);
-  Bind(wxEVT_MENU, [this](wxCommandEvent&) { set_workspace_mode(WorkspaceMode::Backup); }, 1006);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { focused_workspace()->set_workspace_mode(WorkspaceMode::Health); }, 1005);
+  Bind(wxEVT_MENU, [this](wxCommandEvent&) { focused_workspace()->set_workspace_mode(WorkspaceMode::Backup); }, 1006);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { export_config(); }, 1003);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { import_config(); }, 1004);
   Bind(wxEVT_MENU, [this](wxCommandEvent&) { restore_profile(); }, 1007);
@@ -522,12 +580,22 @@ void AppFrame::build_ui() {
   auto add_btn = [gap](wxSizer* sz, wxWindow* btn) {
     sz->Add(btn, 0, wxRIGHT | wxBOTTOM, gap);
   };
-  auto* panel = new wxPanel(this);
-  vsplit_ = new wxSplitterWindow(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_LIVE_UPDATE);
+  auto* panel = workspace_panel_ = new wxPanel(workspace_host_ ? workspace_host_ : this);
+  wxWindow* split_parent = panel;
+  if (!owner_) {
+    desk_split_ = new wxSplitterWindow(panel, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_LIVE_UPDATE);
+    desk_split_->SetSashGravity(0.5);
+    desk_split_->SetMinimumPaneSize(FromDIP(360));
+    desk_primary_ = new wxPanel(desk_split_);
+    split_parent = desk_primary_;
+  }
+  vsplit_ = new wxSplitterWindow(split_parent, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_LIVE_UPDATE);
   auto* top = new wxPanel(vsplit_);
   hsplit_ = new wxSplitterWindow(top, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxSP_LIVE_UPDATE);
   auto* left = new wxPanel(hsplit_);
-  auto* right = new wxPanel(hsplit_);
+  server_sidebar_ = left;
+  left->SetName(L"chrome");
+  auto* right = workspace_ = new wxPanel(hsplit_);
   server_search_ = new wxTextCtrl(left, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
 #if wxCHECK_VERSION(3, 1, 0)
   server_search_->SetHint(L"Поиск VPS…");
@@ -678,19 +746,28 @@ void AppFrame::build_ui() {
     e.Skip();
   });
 
-  server_heading_ = new wxStaticText(right, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+  auto* server_header = server_header_ = new wxPanel(right);
+  server_header->SetName(L"server-header");
+  server_header->SetBackgroundColour(Theme::elevated());
+  server_heading_ = new wxStaticText(server_header, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
+                                    wxST_ELLIPSIZE_END);
   server_heading_->SetName(L"heading");
-  server_meta_ = new wxStaticText(right, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
+  server_meta_ = new wxStaticText(server_header, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize,
+                                 wxST_ELLIPSIZE_END);
   server_meta_->SetName(L"muted");
   auto* head = new wxBoxSizer(wxVERTICAL);
-  head->Add(server_heading_, 0, wxEXPAND);
-  head->Add(server_meta_, 0, wxEXPAND | wxTOP, FromDIP(2));
+  head->Add(server_heading_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, gap);
+  head->AddSpacer(FromDIP(2));
+  head->Add(server_meta_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, gap);
+  server_header->SetSizer(head);
 
   auto* mode_row = new wxBoxSizer(wxHORIZONTAL);
+  mode_nav_ = mode_row;
   mode_btns_.clear();
   for (int i = 0; i < kWorkspaceModeCount; ++i) {
     const auto mode = workspace_mode_from_int(i);
     auto* btn = make_button(right, workspace_mode_label(mode));
+    btn->SetModeTab(mode == workspace_mode_);
     btn->SetToolTip(i == 0   ? L"Команды и связки выбранного VPS"
                     : i == 1 ? L"Состояние выбранного VPS (Ctrl+H)"
                     : i == 2 ? L"Резервные копии VPS (Ctrl+B)"
@@ -728,7 +805,24 @@ void AppFrame::build_ui() {
   mode_stack_->SetSizer(mode_stack_sz);
 
   auto* rs = new wxBoxSizer(wxVERTICAL);
-  rs->Add(head, 0, wxEXPAND | wxBOTTOM, gap);
+  workspace_server_picker_ = new ThemedChoice(right, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxArrayString{});
+  workspace_server_picker_->SetToolTip(L"VPS этой рабочей панели");
+  workspace_server_picker_->Bind(wxEVT_CHOICE, [this](wxCommandEvent& event) {
+    const auto index = static_cast<std::size_t>(event.GetSelection());
+    if (index >= workspace_picker_ids_.size() || workspace_picker_ids_[index] == workspace_server_id_) return;
+    const auto id = workspace_picker_ids_[index];
+    const auto* server = config_.server_by_id(id);
+    if (!server) return;
+    show_archived_servers_ = server->archived;
+    server_archive_cb_->SetValue(show_archived_servers_);
+    servers_section_->SetLabel(show_archived_servers_ ? L"Архив VPS" : L"VPS-серверы");
+    server_filter_.clear();
+    server_search_->ChangeValue(wxString{});
+    refresh_servers(id);
+  });
+  rs->Add(workspace_server_picker_, 0, wxALIGN_RIGHT | wxBOTTOM, gap);
+  workspace_server_picker_->Hide();
+  rs->Add(server_header, 0, wxEXPAND | wxBOTTOM, gap);
   rs->Add(mode_row, 0, wxEXPAND | wxBOTTOM, gap);
   rs->Add(mode_stack_, 1, wxEXPAND);
   right->SetSizer(rs);
@@ -806,12 +900,13 @@ void AppFrame::build_ui() {
   shell_card_sz->Add(shell_stack_, 1, wxEXPAND);
   shell_card->SetSizer(shell_card_sz);
   auto* st = new wxBoxSizer(wxHORIZONTAL);
+  st->Add(section_label(shellp, L"Shell"), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
   st->Add(shell_connect_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
   st->Add(shell_disconnect_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   st->Add(shell_automation_cb_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
-  st->Add(shell_status_, 1, wxALIGN_CENTER_VERTICAL);
   auto* ss = new wxBoxSizer(wxVERTICAL);
-  ss->Add(st, 0, wxEXPAND | wxALL, pad);
+  ss->Add(st, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, pad);
+  ss->Add(shell_status_, 0, wxEXPAND | wxALL, pad);
   auto* shell_context_row = new wxBoxSizer(wxHORIZONTAL);
   shell_context_ = new wxStaticText(shellp, wxID_ANY, L"", wxDefaultPosition, wxDefaultSize, wxST_ELLIPSIZE_END);
   shell_details_ = make_button(shellp, L"Подробности", BtnIcon::List);
@@ -830,12 +925,17 @@ void AppFrame::build_ui() {
 
   bottom_nb_->AddPage(outp, L"Вывод", true);
   bottom_nb_->AddPage(shellp, L"Shell", false);
+  bottom_nb_->SetSideBySide(true);
   auto* bottom_sz = new wxBoxSizer(wxVERTICAL);
   bottom_sz->Add(bottom_nb_, 1, wxEXPAND);
   bottom->SetSizer(bottom_sz);
   vsplit_->SetWindowStyleFlag(vsplit_->GetWindowStyleFlag() & ~wxSP_PERMIT_UNSPLIT);
   vsplit_->SplitHorizontally(top, bottom, FromDIP(420));
   vsplit_->Bind(wxEVT_SPLITTER_DOUBLECLICKED, [](wxSplitterEvent& e) { e.Veto(); });
+  vsplit_->Bind(wxEVT_SIZE, [this](wxSizeEvent& event) {
+    bottom_nb_->SetSideBySide(!compact_workspace_ && event.GetSize().x >= FromDIP(1000));
+    event.Skip();
+  });
 
   shell_connect_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { shell_connect(); });
   shell_disconnect_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { shell_disconnect(); });
@@ -844,9 +944,7 @@ void AppFrame::build_ui() {
     if (auto* term = active_terminal()) term->SetFocus();
   });
   bottom_nb_->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent& e) {
-    if (e.GetSelection() == 1) {
-      if (auto* term = active_terminal()) term->SetFocus();
-    }
+    if (e.GetSelection() == 1) focus_workspace_terminal();
     e.Skip();
   });
 
@@ -870,16 +968,26 @@ void AppFrame::build_ui() {
   queue_btn_ = make_button(status_bar, L"Очередь", BtnIcon::List);
   queue_btn_->Disable();
   queue_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { open_queue(); });
-  console_btn_ = make_button(status_bar, L"Свернуть вывод", BtnIcon::None);
+  console_btn_ = make_button(status_bar, L"Свернуть консоль", BtnIcon::None);
   console_btn_->SetToolTip(L"Свернуть или открыть панель «Вывод / Shell»");
   console_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
     set_console_collapsed(vsplit_->IsSplit());
     persist();
   });
+  fleet_btn_ = make_button(status_bar, L"Требуют внимания");
+  fleet_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    show_fleet_summary(!fleet_panel_ || !fleet_panel_->IsShown());
+  });
   auto* sbs = new wxBoxSizer(wxHORIZONTAL);
   sbs->Add(status_, 1, wxALIGN_CENTER_VERTICAL | wxLEFT | wxRIGHT, pad);
   sbs->Add(config_save_notice_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   sbs->Add(config_retry_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
+  sbs->Add(fleet_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
+  if (!owner_) {
+    second_workspace_btn_ = make_button(status_bar, L"Две панели");
+    second_workspace_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { toggle_second_workspace(); });
+    sbs->Add(second_workspace_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
+  }
   sbs->Add(queue_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   sbs->Add(console_btn_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
   sbs->Add(busy_gauge_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, pad);
@@ -904,13 +1012,28 @@ void AppFrame::build_ui() {
   result_fade_timer_.Start(15000);
 
   auto* root = new wxBoxSizer(wxVERTICAL);
-  root->Add(vsplit_, 1, wxEXPAND | wxALL, pad);
+  if (desk_split_) {
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    layout->Add(vsplit_, 1, wxEXPAND | wxALL, pad);
+    desk_primary_->SetSizer(layout);
+    desk_split_->Initialize(desk_primary_);
+    desk_split_->Bind(wxEVT_SPLITTER_DOUBLECLICKED, [](wxSplitterEvent& e) { e.Veto(); });
+    root->Add(desk_split_, 1, wxEXPAND);
+  } else {
+    root->Add(vsplit_, 1, wxEXPAND | wxALL, pad);
+  }
   root->Add(status_bar, 0, wxEXPAND);
   panel->SetSizer(root);
-  auto* outer = new wxBoxSizer(wxVERTICAL);
-  if (menu_bar_) outer->Add(menu_bar_, 0, wxEXPAND);
-  outer->Add(panel, 1, wxEXPAND);
-  SetSizer(outer);
+  if (workspace_host_) {
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    layout->Add(panel, 1, wxEXPAND);
+    workspace_host_->SetSizer(layout);
+  } else {
+    auto* outer = new wxBoxSizer(wxVERTICAL);
+    outer->Add(menu_bar_, 0, wxEXPAND);
+    outer->Add(panel, 1, wxEXPAND);
+    SetSizer(outer);
+  }
 
   server_search_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) {
     server_filter_ = trim(std::string(server_search_->GetValue().utf8_string()));
@@ -925,7 +1048,10 @@ void AppFrame::build_ui() {
   });
   auto refresh_server_context = [this](wxListEvent&) {
     sync_quick_draft();
-    server_selection_required_ = selected_server() == nullptr;
+    const auto* server = selected_server();
+    workspace_server_id_ = server ? server->id : std::string{};
+    server_selection_required_ = !server;
+    update_workspace_picker();
     rebuild_group_tabs();
     refresh_commands();
     activate_shell_for_selected();
@@ -1272,8 +1398,8 @@ bool AppFrame::reveal_journal_command(const JournalEntry& entry) {
   server_filter_.clear();
   command_search_->ChangeValue(L"");
   config_.settings.last_group_by_server[server_id] = command->group_id;
-  config_.settings.last_command_id = id;
-  config_.settings.last_server_id = server_id;
+  workspace_command_id_ = id;
+  if (!owner_) config_.settings.last_server_id = server_id;
   refresh_servers(server_id);
   command_sections_->SetSelection(0);
   const auto item = std::find(visible_command_ids_.begin(), visible_command_ids_.end(), id);
@@ -1281,13 +1407,13 @@ bool AppFrame::reveal_journal_command(const JournalEntry& entry) {
   const auto row = static_cast<long>(std::distance(visible_command_ids_.begin(), item));
   commands_->SetItemState(row, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
   update_command_details();
-  if (switch_mode) {
+  if (switch_mode && !owner_) {
     config_.settings.workspace_mode = workspace_mode_key(WorkspaceMode::Commands);
     if (!restoring_) persist();
   }
   CallAfter([this, id, alive = alive_] {
     if (!alive->load()) return;
-    Raise();
+    (owner_ ? owner_ : this)->Raise();
     const auto item = std::find(visible_command_ids_.begin(), visible_command_ids_.end(), id);
     if (item != visible_command_ids_.end()) commands_->focus_row(static_cast<long>(item - visible_command_ids_.begin()));
   });
@@ -1297,19 +1423,25 @@ bool AppFrame::reveal_journal_command(const JournalEntry& entry) {
 void AppFrame::init_backup_monitor() {
   BackupMonitor::Deps d;
   d.config = [this]() -> Config& { return config_; };
-  d.busy_server_id = [this] { return busy_server_id_; };
+  d.server_busy = [this](const std::string& id) { return server_busy(id); };
   d.alive = alive_;
   d.journal = backup_journal_;
   d.persist = [this] { persist(); };
   d.on_change = [this, alive = alive_] {
     if (!alive->load()) return;
     if (backup_panel_) backup_panel_->reload();
+    refresh_fleet_summary();
+    if (second_workspace_) {
+      if (second_workspace_->backup_panel_) second_workspace_->backup_panel_->reload();
+      second_workspace_->refresh_fleet_summary();
+    }
   };
   d.on_log = [this, alive = alive_](const std::string& /*job_id*/, const std::string& line) {
-    if (!alive->load() || !backup_panel_) return;
-    backup_panel_->append_log(line);
+    if (!alive->load()) return;
+    if (backup_panel_) backup_panel_->append_log(line);
+    if (second_workspace_ && second_workspace_->backup_panel_) second_workspace_->backup_panel_->append_log(line);
   };
-  backups_ = std::make_unique<BackupMonitor>(std::move(d));
+  backups_ = std::make_shared<BackupMonitor>(std::move(d));
   backups_->start();
 }
 
@@ -1439,8 +1571,7 @@ void AppFrame::update_workspace_mode_ui() {
     if (!btn) continue;
     if (health_btn_ && btn == health_btn_) continue;
     const bool active = static_cast<int>(workspace_mode_) == static_cast<int>(i);
-    btn->SetName(active ? L"accent" : L"");
-    btn->Refresh();
+    btn->SetModeTab(active);
   }
   update_health_button();
 }
@@ -1456,8 +1587,9 @@ void AppFrame::sync_mode_panels_to_server() {
 }
 
 void AppFrame::set_workspace_mode(WorkspaceMode mode, bool user_action) {
+  show_fleet_summary(false);
   workspace_mode_ = mode;
-  if (user_action) {
+  if (user_action && !owner_) {
     config_.settings.workspace_mode = workspace_mode_key(mode);
     if (!restoring_) persist();
   }
@@ -1689,11 +1821,12 @@ void AppFrame::open_settings() {
 }
 
 bool AppFrame::backup_maintenance_busy() const {
-  return backup_panel_ && backup_panel_->maintenance_busy();
+  return (backup_panel_ && backup_panel_->maintenance_busy()) ||
+         (second_workspace_ && second_workspace_->backup_maintenance_busy());
 }
 
 bool AppFrame::files_busy() const {
-  if (backup_maintenance_busy()) return true;
+  if (backup_maintenance_busy() || (second_workspace_ && second_workspace_->files_busy())) return true;
   for (const auto& pair : files_windows_) {
     if (pair.second && pair.second->is_busy()) return true;
   }
@@ -1704,6 +1837,7 @@ bool AppFrame::request_close_for_install() {
   if (backup_maintenance_busy() || !persist()) return false;
   closing_for_install_ = true;
   if (session_) session_->cancel();
+  if (second_workspace_ && second_workspace_->session_) second_workspace_->session_->cancel();
   if (health_) health_->stop();
   wxWindowList top = wxTopLevelWindows;
   for (wxWindow* w : top) {
@@ -1723,20 +1857,24 @@ void AppFrame::track_window_state() {
   normal_geometry_ = window_geometry(this);
 }
 
-bool AppFrame::persist() {
+void AppFrame::remember_primary_layout() {
   track_window_state();
   if (!normal_geometry_.empty()) config_.settings.window_geometry = normal_geometry_;
   config_.settings.window_state = window_maximized_ ? "zoomed" : "normal";
-  if (hsplit_) config_.settings.sash_pos = hsplit_->GetSashPosition();
-  if (vsplit_ && vsplit_->IsSplit()) config_.settings.vsash_pos = vsplit_->GetSashPosition();
+  if (hsplit_->IsSplit()) config_.settings.sash_pos = hsplit_->GetSashPosition();
+  if (vsplit_->IsSplit()) config_.settings.vsash_pos = vsplit_->GetSashPosition();
   store_list_columns(servers_, config_.settings, "servers", server_column_ids());
   store_list_columns(commands_, config_.settings,
                      config_.settings.extended_command_columns ? "commands" : "commands_compact", command_column_ids());
-  if (auto* s = selected_server()) {
-    config_.settings.last_server_id = s->id;
-    config_.settings.last_group_by_server[s->id] = current_group_id();
-  }
-  if (auto* c = selected_command()) config_.settings.last_command_id = c->id;
+  if (!workspace_server_id_.empty()) config_.settings.last_server_id = workspace_server_id_;
+  if (const auto* command = selected_command()) workspace_command_id_ = command->id;
+  if (!workspace_command_id_.empty()) config_.settings.last_command_id = workspace_command_id_;
+}
+
+bool AppFrame::persist() {
+  if (auto* s = selected_server()) config_.settings.last_group_by_server[s->id] = current_group_id();
+  if (auto* c = selected_command()) workspace_command_id_ = c->id;
+  (owner_ ? owner_ : this)->remember_primary_layout();
   try {
     save_config(config_, vault_);
     config_save_error_.clear();
@@ -1760,6 +1898,7 @@ bool AppFrame::persist() {
       log_error(exc.what());
     }
   }
+  sync_peer_after_save();
   return saved;
 }
 
@@ -1899,13 +2038,14 @@ void AppFrame::maybe_run_backup() {
 }
 
 void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) {
-  std::string keep = keep_id;
-  if (keep.empty()) {
-    if (auto* s = selected_server()) keep = s->id;
-    else if (!filter_changed && !server_selection_required_) keep = config_.settings.last_server_id;
-  }
+  std::string keep = keep_id.empty() ? workspace_server_id_ : keep_id;
+  if (keep.empty() && !owner_ && !filter_changed && !server_selection_required_) keep = config_.settings.last_server_id;
   servers_->DeleteAllItems();
+  visible_server_ids_.clear();
   const auto q = wxString::FromUTF8(server_filter_).Lower();
+  const auto ids = server_column_ids();
+  const int health_col = static_cast<int>(std::find(ids.begin(), ids.end(), "health") - ids.begin());
+  const auto thresholds = health_thresholds_of(config_.settings);
   long sel = -1;
   long row = 0;
   bool any_active = false;
@@ -1931,49 +2071,16 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
                                         s.created_at).Lower();
       if (!hay.Contains(q)) continue;
     }
-    // Данные строки — индекс в config_.servers; selected_server() читает именно его,
-    // поэтому фильтрация не ломает соответствие строки и сервера.
+    visible_server_ids_.push_back(s.id);
     servers_->InsertItem(row, L"");
-    fill_row(servers_, row, server_column_ids(),
+    fill_row(servers_, row, ids,
              {{"name", wxString::FromUTF8(s.name)},
               {"host", wxString::FromUTF8(s.username + "@" + s.host + ":" + std::to_string(s.port))},
               {"provider", wxString::FromUTF8(s.provider.empty() ? "—" : s.provider)},
               {"environment", wxString::FromUTF8(server_environment_label(s.environment))},
               {"health", L""}});
-    servers_->SetItemPtrData(row, static_cast<wxUIntPtr>(i));
-    wxColour row_colour = Theme::text();
-    if (health_ && !s.archived) {
-      auto snap = health_->snapshot(s.id);
-      const auto th = health_thresholds_of(config_.settings);
-      apply_health_thresholds(snap, th, s.health_ignore);
-      const auto badges = health_list_badges(snap, th, s.health_enabled);
-      const bool stale = s.health_enabled && !snap.checking &&
-                         health_data_stale(snap, config_.settings.health_interval_sec);
-      std::vector<ListCellBadge> cells;
-      cells.reserve(badges.size());
-      for (const auto& b : badges) {
-        cells.push_back({health_badge_colour(b.level), wxString::FromUTF8(b.tip)});
-      }
-      const auto ids = server_column_ids();
-      for (int col = 0; col < static_cast<int>(ids.size()); ++col) {
-        if (ids[static_cast<std::size_t>(col)] == "health") {
-          if (stale) servers_->SetItem(row, col, L"Устарело");
-          else servers_->SetItemBadges(row, col, std::move(cells));
-          break;
-        }
-      }
-      if (s.health_enabled && (snap.level == HealthLevel::Crit || snap.level == HealthLevel::Offline)) {
-        row_colour = Theme::err();
-      } else if (s.health_enabled && snap.level == HealthLevel::Warn) {
-        row_colour = Theme::warn();
-      }
-    }
-    if (row_colour == Theme::text()) {
-      wxColour accent;
-      if (server_ui_colour(s.ui_colour_dark, s.ui_colour_light, accent)) row_colour = accent;
-    }
-    if (s.archived) row_colour = Theme::muted();
-    style_list_row(servers_, row, row_colour);
+    update_server_health_cell(row, health_col, s, thresholds);
+    style_list_row(servers_, row, s.archived ? Theme::muted() : Theme::text());
     if (s.id == keep) sel = row;
     ++row;
   }
@@ -1996,6 +2103,9 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
     servers_->set_empty_hint(L"");
   }
   if (sel >= 0) servers_->SetItemState(sel, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+  const auto* server = selected_server();
+  workspace_server_id_ = server ? server->id : std::string{};
+  update_workspace_picker();
   sync_quick_draft();
   rebuild_group_tabs();
   refresh_commands();
@@ -2008,7 +2118,7 @@ void AppFrame::refresh_servers(const std::string& keep_id, bool filter_changed) 
 void AppFrame::restore_columns() {
   setup_server_columns();
   setup_command_columns();
-  refresh_servers(config_.settings.last_server_id);
+  refresh_servers(workspace_server_id_);
 }
 
 void AppFrame::maybe_notify_run_finished(const std::string& title, const std::string& detail,
@@ -2052,7 +2162,7 @@ void AppFrame::apply_ui_theme() {
   set_theme(config_.settings.theme);
   set_mono_point_size(config_.settings.terminal_font_pt);
   set_surface_accent(wxNullColour);
-  apply_theme(this);
+  apply_theme(owner_ ? static_cast<wxWindow*>(workspace_panel_) : this);
   style_list(servers_);
   style_list(commands_);
   if (bundles_) style_list(bundles_);
@@ -2074,7 +2184,8 @@ void AppFrame::apply_ui_theme() {
   }
   setup_server_columns();
   setup_command_columns();
-  refresh_servers();
+  refresh_servers(workspace_server_id_);
+  if (second_workspace_) second_workspace_->apply_ui_theme();
 }
 
 std::string AppFrame::current_group_id() const {
@@ -2138,7 +2249,7 @@ void AppFrame::rebuild_group_tabs() {
 
 void AppFrame::refresh_commands() {
   const auto* previous = selected_command();
-  const auto keep = previous ? previous->id : config_.settings.last_command_id;
+  const auto keep = previous ? previous->id : workspace_command_id_;
   commands_->DeleteAllItems();
   visible_command_ids_.clear();
   auto* s = selected_server();
@@ -2253,28 +2364,26 @@ void AppFrame::update_server_heading() {
     }
   }
   apply_server_appearance();
-  if (server_heading_->GetParent()) server_heading_->GetParent()->Layout();
+  workspace_->Layout();
 }
 
 void AppFrame::apply_server_appearance() {
   auto* s = selected_server();
   wxColour accent;
   const bool has_colour = s && server_ui_colour(s->ui_colour_dark, s->ui_colour_light, accent);
-  set_surface_accent(has_colour ? accent : wxNullColour);
-  apply_theme(this);
+  apply_theme(owner_ ? static_cast<wxWindow*>(workspace_panel_) : this);
   style_list(servers_);
   style_list(commands_);
   if (bundles_) style_list(bundles_);
   if (server_heading_) {
-    if (has_colour) {
-      server_heading_->SetName(L"");
-      server_heading_->SetFont(Theme::ui_heading());
-      server_heading_->SetForegroundColour(accent);
-    } else {
-      server_heading_->SetName(L"heading");
-      server_heading_->SetFont(Theme::ui_heading());
-      server_heading_->SetForegroundColour(Theme::text_bright());
-    }
+    const wxColour base = Theme::elevated();
+    const wxColour background = has_colour
+        ? Theme::blend(base, accent, theme_is_dark() ? 0.16f : 0.10f)
+        : base;
+    server_header_->SetBackgroundColour(background);
+    server_heading_->SetBackgroundColour(background);
+    server_meta_->SetBackgroundColour(background);
+    server_meta_->SetForegroundColour(Theme::text());
   }
   const wxFont list_font =
       s ? server_list_font(s->ui_font, s->ui_font_pt) : Theme::ui();
@@ -2336,11 +2445,12 @@ void AppFrame::setup_server_columns() {
     servers_->DeleteColumn(0);
   }
   const auto ids = server_column_ids();
+  const int status_width = FromDIP(142);
   for (const auto& id : ids) {
     if (id == "host") {
       servers_->AppendColumn(L"Адрес", wxLIST_FORMAT_LEFT, FromDIP(180));
     } else if (id == "health") {
-      servers_->AppendColumn(L"Состояние", wxLIST_FORMAT_LEFT, FromDIP(78));
+      servers_->AppendColumn(L"Состояние", wxLIST_FORMAT_LEFT, status_width);
     } else if (id == "environment") {
       servers_->AppendColumn(L"Окружение", wxLIST_FORMAT_LEFT, FromDIP(105));
     } else if (id == "provider") {
@@ -2352,49 +2462,60 @@ void AppFrame::setup_server_columns() {
   auto it = config_.settings.column_widths.find("servers");
   if (it != config_.settings.column_widths.end()) {
     apply_list_columns(servers_, it->second, ids);
+    const auto legacy = it->second.find("health");
+    const auto column = std::find(ids.begin(), ids.end(), "health");
+    if (legacy != it->second.end() && (legacy->second == 78 || legacy->second == FromDIP(78)) && column != ids.end()) {
+      servers_->SetColumnWidth(static_cast<int>(column - ids.begin()), status_width);
+    }
   }
+}
+
+void AppFrame::update_server_health_cell(long row, int column, const Server& server,
+                                        const HealthThresholds& thresholds) {
+  if (column < 0 || column >= servers_->GetColumnCount()) return;
+  if (server.archived || !server.health_enabled) {
+    servers_->SetItem(row, column, server.archived ? L"Архив" : L"Выключено");
+    servers_->SetItemBadges(row, column, {});
+    return;
+  }
+
+  auto snap = health_ ? health_->snapshot(server.id) : HealthSnapshot{};
+  apply_health_thresholds(snap, thresholds, server.health_ignore);
+  auto level = snap.checking ? HealthLevel::Checking : snap.level;
+  wxString status;
+  switch (level) {
+    case HealthLevel::Ok: status = L"Доступен"; break;
+    case HealthLevel::Warn: status = L"Предупреждение"; break;
+    case HealthLevel::Crit: status = L"Критично"; break;
+    case HealthLevel::Offline: status = L"Нет связи"; break;
+    case HealthLevel::Unsupported: status = L"Нет метрик"; break;
+    case HealthLevel::Checking: status = L"Проверяется"; break;
+    default: status = L"Нет данных"; break;
+  }
+  if (level != HealthLevel::Offline && level != HealthLevel::Checking &&
+      health_data_stale(snap, config_.settings.health_interval_sec)) {
+    level = HealthLevel::Unknown;
+    status = L"Устарело";
+  }
+  wxString tooltip = status;
+  if (!snap.error.empty()) tooltip += L"\n" + wxString::FromUTF8(snap.error);
+  for (const auto& badge : health_list_badges(snap, thresholds, true)) {
+    if (!badge.tip.empty()) tooltip += L"\n" + wxString::FromUTF8(badge.tip);
+  }
+  servers_->SetItem(row, column, status);
+  servers_->SetItemBadges(row, column, {{health_badge_colour(level), tooltip}});
 }
 
 void AppFrame::refresh_server_health() {
   if (!servers_ || !health_) return;
   const auto ids = server_column_ids();
-  int health_col = -1;
-  for (int col = 0; col < static_cast<int>(ids.size()); ++col) {
-    if (ids[static_cast<std::size_t>(col)] == "health") {
-      health_col = col;
-      break;
-    }
-  }
-  if (health_col < 0) return;
-  const auto th = health_thresholds_of(config_.settings);
+  const int column = static_cast<int>(std::find(ids.begin(), ids.end(), "health") - ids.begin());
+  const auto thresholds = health_thresholds_of(config_.settings);
   for (long row = 0; row < servers_->GetItemCount(); ++row) {
-    const auto idx = static_cast<std::size_t>(servers_->GetItemData(row));
-    if (idx >= config_.servers.size()) continue;
-    const auto& s = config_.servers[idx];
-    if (s.archived) continue;
-    auto snap = health_->snapshot(s.id);
-    apply_health_thresholds(snap, th, s.health_ignore);
-    const auto badges = health_list_badges(snap, th, s.health_enabled);
-    std::vector<ListCellBadge> cells;
-    cells.reserve(badges.size());
-    for (const auto& b : badges) {
-      cells.push_back({health_badge_colour(b.level), wxString::FromUTF8(b.tip)});
+    if (static_cast<std::size_t>(row) >= visible_server_ids_.size()) break;
+    if (const auto* server = config_.server_by_id(visible_server_ids_[static_cast<std::size_t>(row)])) {
+      update_server_health_cell(row, column, *server, thresholds);
     }
-    const bool stale = s.health_enabled && !snap.checking &&
-                       health_data_stale(snap, config_.settings.health_interval_sec);
-    servers_->SetItem(row, health_col, stale ? L"Устарело" : L"");
-    if (stale) cells.clear();
-    servers_->SetItemBadges(row, health_col, std::move(cells));
-    wxColour row_colour = Theme::text();
-    if (s.health_enabled && (snap.level == HealthLevel::Crit || snap.level == HealthLevel::Offline)) {
-      row_colour = Theme::err();
-    } else if (s.health_enabled && snap.level == HealthLevel::Warn) {
-      row_colour = Theme::warn();
-    } else {
-      wxColour accent;
-      if (server_ui_colour(s.ui_colour_dark, s.ui_colour_light, accent)) row_colour = accent;
-    }
-    style_list_row(servers_, row, row_colour);
   }
 }
 
@@ -2551,11 +2672,9 @@ void AppFrame::clear_command_sort() {
 }
 
 Server* AppFrame::selected_server() {
-  long row = servers_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-  if (row < 0) return nullptr;
-  auto idx = static_cast<std::size_t>(servers_->GetItemData(row));
-  if (idx >= config_.servers.size()) return nullptr;
-  return &config_.servers[idx];
+  const long row = servers_->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+  if (row < 0 || static_cast<std::size_t>(row) >= visible_server_ids_.size()) return nullptr;
+  return config_.server_by_id(visible_server_ids_[static_cast<std::size_t>(row)]);
 }
 
 std::vector<Command*> AppFrame::selected_commands() {
@@ -2659,9 +2778,7 @@ void AppFrame::append_output(const std::string& text, const wxColour* colour) {
     if (it != shells_.end()) term = it->second.terminal;
     if (bottom_nb_ && bottom_nb_->GetSelection() != 1) bottom_nb_->SetSelection(1);
     if (id == shell_active_id_ && vsplit_->IsSplit()) {
-      CallAfter([this] {
-        if (auto* t = active_terminal()) t->SetFocus();
-      });
+      CallAfter([this] { focus_workspace_terminal(); });
     }
     if (!term) return;
     if (!active_output_entry_.id.empty() && active_output_entry_.server_id == id &&
@@ -2689,6 +2806,12 @@ void AppFrame::append_output(const std::string& text, const wxColour* colour) {
   }
   output_->SetDefaultStyle(wxTextAttr(colour ? *colour : Theme::text()));
   static_cast<RunOutput*>(output_)->append_chunk(wxString::FromUTF8(text));
+}
+
+void AppFrame::focus_workspace_terminal() {
+  auto* frame = owner_ ? owner_ : this;
+  if (frame->focused_workspace() != this || !workspace_panel_->IsShownOnScreen()) return;
+  if (auto* terminal = active_terminal(); terminal && terminal->IsShownOnScreen()) terminal->SetFocus();
 }
 
 TerminalView* AppFrame::active_terminal() {
@@ -2876,9 +2999,7 @@ void AppFrame::set_busy(bool busy) {
     busy_timer_.Start(250);
     if (shell_takes_automation() && vsplit_->IsSplit()) {
       if (bottom_nb_ && bottom_nb_->GetSelection() != 1) bottom_nb_->SetSelection(1);
-      CallAfter([this] {
-        if (auto* t = active_terminal()) t->SetFocus();
-      });
+      CallAfter([this] { focus_workspace_terminal(); });
     }
   } else {
     const std::string settle_id = busy_server_id_;
@@ -2896,9 +3017,7 @@ void AppFrame::set_busy(bool busy) {
     }
     if (vsplit_->IsSplit() && session_automation_to_shell_ && active_shell() && active_shell()->running() &&
         bottom_nb_ && bottom_nb_->GetSelection() == 1) {
-      CallAfter([this] {
-        if (auto* t = active_terminal()) t->SetFocus();
-      });
+      CallAfter([this] { focus_workspace_terminal(); });
     }
   }
 }
@@ -3030,13 +3149,18 @@ void AppFrame::init_health_monitor() {
   HealthMonitor::Deps d;
   d.servers = [this] { return config_.servers; };
   d.settings = [this] { return config_.settings; };
-  d.busy_server_id = [this] { return busy_server_id_; };
+  d.server_busy = [this](const std::string& id) { return server_busy(id); };
   d.alive = alive_;
   d.on_change = [this, alive = alive_] {
     if (!alive->load()) return;
     if (health_panel_) health_panel_->reload();
     refresh_server_health();
     update_health_button();
+    if (second_workspace_) {
+      if (second_workspace_->health_panel_) second_workspace_->health_panel_->reload();
+      second_workspace_->refresh_server_health();
+      second_workspace_->update_health_button();
+    }
   };
   d.on_level_change = [this, alive = alive_](const HealthSnapshot& previous, const HealthSnapshot& current) {
     if (!alive->load() || !journal_) return;
@@ -3091,7 +3215,7 @@ void AppFrame::init_health_monitor() {
     e.output = std::move(bits);
     journal_->append(std::move(e));
   };
-  health_ = std::make_unique<HealthMonitor>(std::move(d));
+  health_ = std::make_shared<HealthMonitor>(std::move(d));
   update_health_button();
   health_->start();
 }
@@ -3105,8 +3229,7 @@ void AppFrame::update_health_button() {
     if (s.health_enabled && !s.archived) enabled.push_back(s.id);
   }
   const auto alert = health_ ? health_fleet_alert(health_->snapshots(), enabled) : HealthFleetAlert{};
-  health_btn_->SetName(active ? L"accent" : L"");
-  health_btn_->Refresh();
+  health_btn_->SetModeTab(active);
   health_alert_count_->SetForegroundColour(Theme::err());
   const int count = alert.total();
   health_alert_count_->SetLabel(count > 99 ? wxString(L"99+") :
@@ -3120,6 +3243,115 @@ void AppFrame::update_health_button() {
     health_alert_count_->UnsetToolTip();
     health_btn_->SetToolTip(L"Состояние выбранного VPS (Ctrl+H)");
   }
+  refresh_fleet_summary();
+}
+
+void AppFrame::show_fleet_summary(bool show) {
+  if (!workspace_ || !fleet_btn_) return;
+  if (!show && (!fleet_panel_ || !fleet_panel_->IsShown())) return;
+  if (!fleet_panel_) {
+    fleet_panel_ = new wxScrolledWindow(workspace_, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxVSCROLL);
+    fleet_panel_->SetScrollRate(0, FromDIP(12));
+    fleet_panel_->SetSizer(new wxBoxSizer(wxVERTICAL));
+    workspace_->GetSizer()->Add(fleet_panel_, 1, wxEXPAND);
+    fleet_server_count_ = -1;
+  }
+  fleet_panel_->Show(show);
+  server_header_->Show(!show);
+  mode_nav_->ShowItems(!show);
+  mode_stack_->Show(!show);
+  refresh_fleet_summary();
+  workspace_->Layout();
+  if (show) fleet_panel_->SetFocus();
+}
+
+void AppFrame::refresh_fleet_summary() {
+  if (!fleet_btn_ || !health_) return;
+  const auto thresholds = health_thresholds_of(config_.settings);
+  decltype(fleet_issues_) issues;
+  int server_count = 0;
+  for (const auto& server : config_.servers) {
+    if (server.archived) continue;
+    ++server_count;
+    if (!server.health_enabled) continue;
+    auto snap = health_->snapshot(server.id);
+    apply_health_thresholds(snap, thresholds, server.health_ignore);
+    if (!health_level_is_alert(snap.level)) continue;
+    auto details = snap.level == HealthLevel::Offline
+        ? (snap.error.empty() ? std::string("Нет связи") : snap.error)
+        : health_alert_summary(snap, thresholds, 3, server.health_ignore);
+    if (details.empty()) details = health_level_label(snap.level);
+    issues.push_back({server.id, server.name.empty() ? server.host : server.name, std::move(details), snap.level, {}});
+  }
+  for (const auto& job : config_.backup_jobs) {
+    if ((!job.enabled && !job.cron_installed) || (job.last_status != "error" && job.last_status != "warned")) continue;
+    const auto* server = config_.server_by_id(job.source_server_id);
+    if (!server || server->archived) continue;
+    const auto severity = job.last_status == "error" ? HealthLevel::Crit : HealthLevel::Warn;
+    auto details = severity == HealthLevel::Crit ? std::string("Ошибка резервного копирования")
+                                                : std::string("Резервное копирование с предупреждением");
+    if (!job.last_error.empty()) details += " · " + job.last_error;
+    const auto caption = (server->name.empty() ? server->host : server->name) + " · " + job.name;
+    issues.push_back({server->id, caption, std::move(details), severity, job.id});
+  }
+  std::stable_sort(issues.begin(), issues.end(), [](const FleetIssue& a, const FleetIssue& b) {
+    return a.level > b.level;
+  });
+  const bool shown = fleet_panel_ && fleet_panel_->IsShown();
+  const wxString caption = shown ? wxString(L"К выбранному VPS") : issues.empty()
+      ? wxString(L"Требуют внимания") : wxString::Format(L"Требуют внимания · %zu", issues.size());
+  if (fleet_btn_->GetLabel() != caption) {
+    fleet_btn_->SetLabel(caption);
+    fleet_btn_->GetParent()->Layout();
+  }
+  if (!shown || (fleet_issues_ == issues && fleet_server_count_ == server_count)) return;
+  fleet_issues_ = std::move(issues);
+  fleet_server_count_ = server_count;
+  auto* sizer = fleet_panel_->GetSizer();
+  int scroll_x = 0, scroll_y = 0;
+  fleet_panel_->GetViewStart(&scroll_x, &scroll_y);
+  sizer->Clear(true);
+  const int pad = FromDIP(12);
+  auto* title = new wxStaticText(fleet_panel_, wxID_ANY, L"Требуют внимания");
+  title->SetName(L"title");
+  sizer->Add(title, 0, wxLEFT | wxTOP, pad);
+  auto* count = new wxStaticText(
+      fleet_panel_, wxID_ANY, wxString::Format(L"VPS: %d   ·   Проблем: %zu", server_count, fleet_issues_.size()));
+  count->SetName(L"muted");
+  sizer->Add(count, 0, wxALL, pad);
+  if (fleet_issues_.empty()) {
+    sizer->Add(new wxStaticText(fleet_panel_, wxID_ANY, L"Нет предупреждений по последним проверкам."), 0, wxLEFT | wxBOTTOM, pad);
+  }
+  for (const auto& [id, name, details, level, job_id] : fleet_issues_) {
+    auto* card = new RoundedCard(fleet_panel_);
+    auto* line = new wxBoxSizer(wxHORIZONTAL);
+    auto* text = new wxBoxSizer(wxVERTICAL);
+    text->Add(section_label(card, wxString::FromUTF8(name)), 0, wxEXPAND);
+    auto* reason = new wxStaticText(card, wxID_ANY, wxString::FromUTF8(details), wxDefaultPosition, wxDefaultSize,
+                                    wxST_ELLIPSIZE_END);
+    reason->SetName(level == HealthLevel::Warn ? L"warn" : L"error");
+    reason->SetToolTip(wxString::FromUTF8(details));
+    text->Add(reason, 0, wxEXPAND | wxTOP, FromDIP(4));
+    line->Add(text, 1, wxEXPAND | wxALL, pad);
+    auto* open = make_button(card, job_id.empty() ? L"Открыть состояние" : L"Открыть задание");
+    open->Bind(wxEVT_BUTTON, [this, target_id = id, backup_id = job_id](wxCommandEvent&) {
+      show_archived_servers_ = false;
+      server_archive_cb_->SetValue(false);
+      servers_section_->SetLabel(L"VPS-серверы");
+      server_filter_.clear();
+      server_search_->ChangeValue(wxString{});
+      refresh_servers(target_id);
+      set_workspace_mode(backup_id.empty() ? WorkspaceMode::Health : WorkspaceMode::Backup);
+      if (!backup_id.empty() && backup_panel_) backup_panel_->focus_job(backup_id);
+    });
+    line->Add(open, 0, wxALIGN_CENTER_VERTICAL | wxALL, pad);
+    card->SetSizer(line);
+    sizer->Add(card, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, pad);
+  }
+  apply_theme(fleet_panel_);
+  fleet_panel_->FitInside();
+  fleet_panel_->Layout();
+  fleet_panel_->Scroll(scroll_x, scroll_y);
 }
 
 void AppFrame::update_queue_button() {
@@ -3228,25 +3460,97 @@ void AppFrame::update_command_details() {
   command_details_->GetParent()->Layout();
 }
 
+void AppFrame::set_compact_workspace(bool compact) {
+  if (compact_workspace_ == compact) return;
+  compact_workspace_ = compact;
+  if (compact) {
+    normal_sidebar_sash_ = hsplit_->GetSashPosition();
+    hsplit_->Unsplit(server_sidebar_);
+  } else {
+    hsplit_->SplitVertically(server_sidebar_, workspace_, normal_sidebar_sash_);
+  }
+  workspace_server_picker_->Show(compact);
+  update_workspace_picker();
+  bottom_nb_->SetSideBySide(!compact && vsplit_->GetClientSize().x >= FromDIP(1000));
+  workspace_->Layout();
+  workspace_panel_->Layout();
+}
+
+void AppFrame::toggle_second_workspace() {
+  if (!desk_split_) return;
+  if (desk_split_->IsSplit()) {
+    desk_split_->Unsplit(desk_secondary_host_);
+    set_compact_workspace(false);
+    server_search_->SetFocus();
+    second_workspace_btn_->SetLabel(L"Две панели");
+  } else {
+    if (!second_workspace_) {
+      desk_secondary_host_ = new wxPanel(desk_split_);
+      second_workspace_.reset(new AppFrame(profile_, this, desk_secondary_host_));
+    }
+    set_compact_workspace(true);
+    desk_split_->SplitVertically(desk_primary_, desk_secondary_host_, desk_split_->GetClientSize().x / 2);
+    desk_secondary_host_->Layout();
+    second_workspace_btn_->SetLabel(L"Одна панель");
+  }
+  second_workspace_btn_->GetParent()->Layout();
+}
+
+void AppFrame::update_workspace_picker() {
+  if (!workspace_server_picker_ || !compact_workspace_) return;
+  workspace_picker_ids_.clear();
+  workspace_server_picker_->Clear();
+  int selection = -1;
+  for (const auto& server : config_.servers) {
+    if (server.archived && server.id != workspace_server_id_) continue;
+    auto caption = wxString::FromUTF8(server.name.empty() ? server.host : server.name);
+    if (server.archived) caption += L" (архив)";
+    const int index = workspace_server_picker_->Append(caption);
+    if (server.id == workspace_server_id_) selection = index;
+    workspace_picker_ids_.push_back(server.id);
+  }
+  workspace_server_picker_->SetSelection(selection);
+  workspace_server_picker_->Enable(!workspace_picker_ids_.empty());
+  workspace_->Layout();
+}
+
+void AppFrame::sync_peer_after_save() {
+  auto* peer = owner_ ? owner_ : second_workspace_.get();
+  if (!peer || peer->peer_refresh_queued_ || !peer->alive_->load()) return;
+  peer->peer_refresh_queued_ = true;
+  peer->CallAfter([peer, alive = peer->alive_] {
+    if (!alive->load()) return;
+    peer->peer_refresh_queued_ = false;
+    const auto keep = peer->workspace_server_id_;
+    if (const auto* server = peer->config_.server_by_id(keep); server && server->archived != peer->show_archived_servers_) {
+      peer->show_archived_servers_ = server->archived;
+      peer->server_archive_cb_->SetValue(server->archived);
+      peer->servers_section_->SetLabel(server->archived ? L"Архив VPS" : L"VPS-серверы");
+    }
+    peer->refresh_servers(keep);
+  });
+}
+
 void AppFrame::set_console_collapsed(bool collapsed) {
   if (collapsed && vsplit_->IsSplit()) {
-    config_.settings.vsash_pos = vsplit_->GetSashPosition();
+    console_sash_ = vsplit_->GetSashPosition();
+    if (!owner_) config_.settings.vsash_pos = console_sash_;
     vsplit_->Unsplit(bottom_panel_);
   } else if (!collapsed && !vsplit_->IsSplit()) {
     const int height = vsplit_->GetClientSize().y;
     const int pane = vsplit_->GetMinimumPaneSize();
-    const int preferred = config_.settings.vsash_pos > 0 ? config_.settings.vsash_pos : height * 2 / 3;
+    const int preferred = console_sash_ > 0 ? console_sash_ : height * 2 / 3;
     vsplit_->SplitHorizontally(vsplit_->GetWindow1(), bottom_panel_, std::clamp(preferred, pane, std::max(pane, height - pane)));
     console_unread_ = false;
   }
-  config_.settings.console_collapsed = !vsplit_->IsSplit();
+  if (!owner_) config_.settings.console_collapsed = !vsplit_->IsSplit();
   update_console_button();
 }
 
 void AppFrame::update_console_button() {
   if (!console_btn_) return;
-  console_btn_->SetLabel(vsplit_->IsSplit() ? L"Свернуть вывод" :
-                         (console_unread_ ? L"Новый вывод" : L"Показать вывод"));
+  console_btn_->SetLabel(vsplit_->IsSplit() ? L"Свернуть консоль" :
+                         (console_unread_ ? L"Новый вывод" : L"Показать консоль"));
   console_btn_->GetParent()->Layout();
 }
 
@@ -3317,7 +3621,7 @@ void AppFrame::advance_command_selection() {
   const long next = cur + 1;
   commands_->SetItemState(next, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED,
                           wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
-  config_.settings.last_command_id = visible_command_ids_[static_cast<std::size_t>(next)];
+  workspace_command_id_ = visible_command_ids_[static_cast<std::size_t>(next)];
   update_command_details();
 }
 
@@ -3640,7 +3944,8 @@ void AppFrame::import_config() {
 
 void AppFrame::restore_profile() {
   const auto idle = [this] {
-    return !busy_ && !runs_->has_queue() && !files_busy() &&
+    return !is_busy() && !runs_->has_queue() &&
+           (!second_workspace_ || !second_workspace_->runs_->has_queue()) && !files_busy() &&
            (!health_ || !health_->worker_busy()) && (!backups_ || !backups_->worker_busy());
   };
   if (!idle()) {
@@ -3752,8 +4057,16 @@ void AppFrame::restore_profile() {
     server_archive_cb_->SetValue(false);
     show_archived_servers_ = false;
     servers_section_->SetLabel(L"VPS-серверы");
+    if (second_workspace_) {
+      if (desk_split_->IsSplit()) toggle_second_workspace();
+      second_workspace_.reset();
+      desk_secondary_host_->Destroy();
+      desk_secondary_host_ = nullptr;
+    }
     config_ = std::move(restored);
     vault_ = std::move(restored_vault);
+    workspace_server_id_ = config_.settings.last_server_id;
+    workspace_command_id_ = config_.settings.last_command_id;
     journal_->max_entries = config_.settings.journal_max_entries;
     if (master_pw_menu_item_) {
       master_pw_menu_item_->SetItemLabel(config_.has_vault ? L"Сменить мастер-пароль…" : L"Задать мастер-пароль…");

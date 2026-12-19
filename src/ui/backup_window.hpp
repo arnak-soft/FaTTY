@@ -35,6 +35,7 @@ class BackupWindow : public wxPanel {
   bool maintenance_busy() const { return maintenance_busy_; }
   void append_log(const std::string& line);
   void set_preferred_server(const std::string& server_id);
+  void focus_job(const std::string& job_id);
   const std::string& preferred_server() const { return preferred_server_id_; }
 
  private:

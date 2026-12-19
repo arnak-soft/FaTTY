@@ -73,6 +73,7 @@ class RoundButton : public wxControl {
   RoundButton(wxWindow* parent, wxWindowID id, const wxString& label, BtnIcon icon = BtnIcon::None);
   void SetLabel(const wxString& label) override;
   void SetIcon(BtnIcon icon);
+  void SetModeTab(bool selected);
   void SetDefault();
   bool AcceptsFocus() const override { return IsShown() && IsEnabled(); }
 
@@ -92,6 +93,8 @@ class RoundButton : public wxControl {
   bool hovered_ = false;
   bool pressed_ = false;
   bool default_ = false;
+  bool mode_tab_ = false;
+  bool mode_selected_ = false;
 };
 
 RoundButton* make_button(wxWindow* parent, const wxString& label, wxWindowID id = wxID_ANY);
@@ -110,6 +113,7 @@ class RoundedNotebook : public wxPanel {
   wxString GetPageText(std::size_t n) const;
   int GetSelection() const { return selection_; }
   int SetSelection(int n);
+  void SetSideBySide(bool side_by_side);
 
  private:
   friend class TabStrip;
@@ -125,6 +129,7 @@ class RoundedNotebook : public wxPanel {
   wxPanel* body_{};
   std::vector<Page> pages_;
   int selection_ = -1;
+  bool side_by_side_ = false;
 };
 
 class TabStrip : public wxPanel {

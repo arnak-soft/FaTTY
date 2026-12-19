@@ -232,6 +232,8 @@ void apply_theme(wxWindow* window) {
   } else if (dynamic_cast<RoundButton*>(window) || dynamic_cast<RoundedNotebook*>(window) ||
              dynamic_cast<TabStrip*>(window)) {
     window->SetForegroundColour(Theme::text());
+  } else if (name == L"server-header") {
+    window->SetForegroundColour(Theme::text());
   } else if (name == L"card-page") {
     window->SetBackgroundColour(Theme::elevated());
     window->SetForegroundColour(Theme::text());

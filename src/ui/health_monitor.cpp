@@ -141,13 +141,12 @@ void HealthMonitor::tick() {
   auto servers = deps_.servers();
   if (servers.empty()) return;
   const auto settings = deps_.settings();
-  const std::string busy = deps_.busy_server_id ? deps_.busy_server_id() : std::string{};
   std::string force_pick;
   {
     std::lock_guard lock(mutex_);
     for (const auto& s : servers) {
       if (!s.health_enabled || s.archived) continue;
-      if (s.id == busy) continue;
+      if (deps_.server_busy && deps_.server_busy(s.id)) continue;
       if (force_.count(s.id)) {
         force_pick = s.id;
         break;
@@ -171,7 +170,7 @@ void HealthMonitor::tick() {
     for (int i = 0; i < n; ++i) {
       const auto& s = servers[(next_ + static_cast<std::size_t>(i)) % servers.size()];
       if (!s.health_enabled || s.archived) continue;
-      if (s.id == busy) continue;
+      if (deps_.server_busy && deps_.server_busy(s.id)) continue;
       HealthSnapshot prev;
       {
         std::lock_guard lock(mutex_);

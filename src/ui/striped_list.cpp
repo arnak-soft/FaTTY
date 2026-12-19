@@ -15,11 +15,11 @@ namespace {
 
 wxColour row_bg(const wxColour& base, int row, bool selected) {
   if (selected) {
-    return Theme::blend(base, Theme::accent(), theme_is_dark() ? 0.35f : 0.28f);
+    return Theme::blend(base, Theme::accent(), theme_is_dark() ? 0.20f : 0.17f);
   }
   if (row % 2 == 0) return base;
   return Theme::blend(base, theme_is_dark() ? wxColour(255, 255, 255) : wxColour(0, 0, 0),
-                      theme_is_dark() ? 0.11f : 0.07f);
+                      theme_is_dark() ? 0.025f : 0.02f);
 }
 
 void draw_sort_arrow(wxDC& dc, wxWindow* win, int x, int y, bool ascending, const wxColour& colour) {
@@ -410,21 +410,24 @@ void StripedListCtrl::Body::on_paint(wxPaintEvent&) {
         const auto& badges = item.badges[static_cast<std::size_t>(col)];
         int bx = cell.x;
         const int by = y + (h - badge) / 2;
-        const int radius = FromDIP(2);
         for (const auto& b : badges) {
           dc.SetPen(*wxTRANSPARENT_PEN);
           dc.SetBrush(wxBrush(b.colour.IsOk() ? b.colour : Theme::muted()));
-          dc.DrawRoundedRectangle(bx, by, badge, badge, radius);
+          dc.DrawEllipse(bx, by, badge, badge);
           bx += badge + gap;
         }
-      } else {
-        wxString text;
-        if (col < static_cast<int>(item.cells.size())) text = item.cells[static_cast<std::size_t>(col)];
-        dc.DrawLabel(text, cell, wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL);
+        const int inset = static_cast<int>(badges.size()) * (badge + gap);
+        cell.x += inset;
+        cell.width = std::max(0, cell.width - inset);
+      }
+      if (cell.width > 0 && col < static_cast<int>(item.cells.size())) {
+        dc.DrawLabel(item.cells[static_cast<std::size_t>(col)], cell, wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL);
       }
       dc.DestroyClippingRegion();
       x += w;
     }
+    dc.SetPen(wxPen(Theme::blend(base, Theme::border(), 0.55f)));
+    dc.DrawLine(0, y + h - 1, row_rc.width, y + h - 1);
   }
 }
 
@@ -456,7 +459,9 @@ void StripedListCtrl::Body::on_motion(wxMouseEvent& e) {
   dc.SetFont(list_font);
   const int pad = FromDIP(6);
   const int col_w = owner_->columns_[static_cast<std::size_t>(col)].width;
-  if (dc.GetTextExtent(text).x > std::max(0, col_w - pad * 2)) {
+  const auto badges = col < static_cast<int>(item.badges.size()) ? item.badges[static_cast<std::size_t>(col)].size() : 0;
+  const int badge_width = static_cast<int>(badges) * (owner_->badge_size() + owner_->badge_gap());
+  if (dc.GetTextExtent(text).x > std::max(0, col_w - pad * 2 - badge_width)) {
     set_hover_tip(text);
   } else {
     set_hover_tip(L"");

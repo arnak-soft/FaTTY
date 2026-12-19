@@ -622,6 +622,16 @@ void BackupWindow::set_preferred_server(const std::string& server_id) {
   rebuild_list();
 }
 
+void BackupWindow::focus_job(const std::string& job_id) {
+  const auto it = std::find(row_job_ids_.begin(), row_job_ids_.end(), job_id);
+  if (it == row_job_ids_.end()) return;
+  const auto row = static_cast<long>(it - row_job_ids_.begin());
+  list_->SetItemState(row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
+  list_->EnsureVisible(row);
+  list_->SetFocus();
+  update_action_buttons();
+}
+
 void BackupWindow::append_log(const std::string& line) {
   if (!log_) return;
   log_->AppendText(wxString::FromUTF8(line));

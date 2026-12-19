@@ -432,6 +432,12 @@ void RoundButton::SetIcon(BtnIcon icon) {
   Refresh();
 }
 
+void RoundButton::SetModeTab(bool selected) {
+  mode_tab_ = true;
+  mode_selected_ = selected;
+  Refresh();
+}
+
 void RoundButton::SetDefault() {
   default_ = true;
   auto* top = wxGetTopLevelParent(this);
@@ -536,8 +542,9 @@ void RoundButton::on_paint(wxPaintEvent&) {
   SetBackgroundColour(parent_bg);
   const bool accent = GetName() == L"accent";
   const bool danger = GetName() == L"danger";
-  wxColour fill = accent ? Theme::accent() : danger ? Theme::err() : Theme::btn();
+  wxColour fill = mode_tab_ ? parent_bg : accent ? Theme::accent() : danger ? Theme::err() : Theme::btn();
   wxColour fg = (accent || danger) ? *wxWHITE : Theme::text_bright();
+  if (mode_tab_ && !mode_selected_) fg = Theme::muted();
   if (!IsEnabled()) {
     fill = Theme::chrome();
     fg = Theme::muted();
@@ -582,6 +589,13 @@ void RoundButton::on_paint(wxPaintEvent&) {
     tx += icon_sz + igap;
   }
   gc.DrawText(label, tx, (sz.y - text.y) / 2);
+  if (mode_selected_) {
+    const int inset = FromDIP(5);
+    const int height = FromDIP(3);
+    gc.SetPen(*wxTRANSPARENT_PEN);
+    gc.SetBrush(wxBrush(Theme::accent()));
+    gc.DrawRectangle(inset, sz.y - height, std::max(0, sz.x - 2 * inset), height);
+  }
 }
 
 RoundButton* make_button(wxWindow* parent, const wxString& label, wxWindowID id) {
@@ -891,7 +905,7 @@ int RoundedNotebook::SetSelection(int n) {
   if (n < 0 || n >= static_cast<int>(pages_.size())) return selection_;
   const int old = selection_;
   if (old == n) return old;
-  if (old >= 0 && static_cast<std::size_t>(old) < pages_.size()) {
+  if (!side_by_side_ && old >= 0 && static_cast<std::size_t>(old) < pages_.size()) {
     pages_[static_cast<std::size_t>(old)].window->Hide();
   }
   selection_ = n;
@@ -900,6 +914,24 @@ int RoundedNotebook::SetSelection(int n) {
   strip_->Refresh();
   emit_changed(old, selection_);
   return old;
+}
+
+void RoundedNotebook::SetSideBySide(bool side_by_side) {
+  if (side_by_side_ == side_by_side) return;
+  side_by_side_ = side_by_side;
+  auto* sizer = static_cast<wxBoxSizer*>(body_->GetSizer());
+  sizer->SetOrientation(side_by_side ? wxHORIZONTAL : wxVERTICAL);
+  body_->SetName(side_by_side ? L"" : L"card-page");
+  body_->SetBackgroundColour(side_by_side ? Theme::bg() : Theme::elevated());
+  strip_->Show(!side_by_side);
+  for (std::size_t i = 0; i < pages_.size(); ++i) {
+    auto* item = sizer->GetItem(i);
+    item->SetFlag(side_by_side && i + 1 < pages_.size() ? wxEXPAND | wxRIGHT : wxEXPAND);
+    item->SetBorder(side_by_side ? FromDIP(4) : 0);
+    item->Show(side_by_side || static_cast<int>(i) == selection_);
+  }
+  InvalidateBestSize();
+  relayout_body();
 }
 
 void RoundedNotebook::emit_changed(int old_sel, int new_sel) {

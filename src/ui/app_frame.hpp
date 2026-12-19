@@ -19,6 +19,7 @@
 #include <wx/frame.h>
 #include <wx/menu.h>
 #include <wx/gauge.h>
+#include <wx/scrolwin.h>
 #include <wx/sizer.h>
 #include <wx/splitter.h>
 #include <wx/stattext.h>
@@ -43,17 +44,33 @@ class BundleStepsWindow;
 class AppFrame : public wxFrame {
  public:
   AppFrame(Config config, SessionVault vault);
-  bool is_busy() const { return busy_; }
+  ~AppFrame() override;
+  bool is_busy() const;
   bool files_busy() const;
   bool request_close_for_install();
 
  private:
+  struct Profile {
+    Config config;
+    SessionVault vault;
+  };
+  AppFrame(std::shared_ptr<Profile> profile, AppFrame* owner, wxWindow* host);
+  void handle_workspace_key(wxKeyEvent& event);
+  void stop_workspace();
+  void toggle_second_workspace();
+  void set_compact_workspace(bool compact);
+  void update_workspace_picker();
+  void sync_peer_after_save();
+  bool server_busy(const std::string& id) const;
+  AppFrame* focused_workspace();
   void build_menu();
   void build_ui();
   void init_run_controllers();
   void init_health_monitor();
   void init_backup_monitor();
   void update_health_button();
+  void show_fleet_summary(bool show);
+  void refresh_fleet_summary();
   void ensure_mode_panels();
   void set_workspace_mode(WorkspaceMode mode, bool user_action = true);
   void update_workspace_mode_ui();
@@ -64,8 +81,10 @@ class AppFrame : public wxFrame {
   void activate_shell_for_selected();
   void stop_all_shells();
   TerminalView* active_terminal();
+  void focus_workspace_terminal();
   ShellSession* active_shell();
   bool persist();
+  void remember_primary_layout();
   void update_queue_button();
   void open_queue();
   void update_command_details();
@@ -76,6 +95,7 @@ class AppFrame : public wxFrame {
   void apply_ui_theme();
   void refresh_servers(const std::string& keep_id = {}, bool filter_changed = false);
   void refresh_server_health();
+  void update_server_health_cell(long row, int column, const Server& server, const HealthThresholds& thresholds);
   void refresh_commands();
   void update_server_heading();
   void refresh_bundles();
@@ -153,15 +173,19 @@ class AppFrame : public wxFrame {
   void rename_group(const std::string& group_id);
   void delete_group(const std::string& group_id);
 
-  Config config_;
-  SessionVault vault_;
+  std::shared_ptr<Profile> profile_;
+  AppFrame* owner_{};
+  wxWindow* workspace_host_{};
+  Config& config_;
+  SessionVault& vault_;
   std::shared_ptr<Journal> journal_;
   std::shared_ptr<BackupJournal> backup_journal_;
   std::shared_ptr<SSHSession> session_;
   std::unique_ptr<RunController> runs_;
   std::unique_ptr<BundleController> bundle_run_;
-  std::unique_ptr<HealthMonitor> health_;
-  std::unique_ptr<BackupMonitor> backups_;
+  std::shared_ptr<HealthMonitor> health_;
+  std::shared_ptr<BackupMonitor> backups_;
+  std::unique_ptr<AppFrame> second_workspace_;
   std::map<std::string, std::string> remote_cwd_;
   std::map<std::string, CommandRunStats> command_stats_;
   std::map<std::string, CommandRunStats> bundle_stats_;
@@ -186,16 +210,46 @@ class AppFrame : public wxFrame {
   std::string command_sort_server_id_;
   std::string command_sort_group_id_;
   std::vector<std::string> visible_command_ids_;
+  std::vector<std::string> visible_server_ids_;
   std::chrono::steady_clock::time_point run_start_{};
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   std::shared_ptr<std::atomic<bool>> worker_running_ = std::make_shared<std::atomic<bool>>(false);
 
+  wxPanel* workspace_panel_{};
+  wxSplitterWindow* desk_split_{};
+  wxPanel* desk_primary_{};
+  wxPanel* desk_secondary_host_{};
   wxSplitterWindow* vsplit_{};
   wxSplitterWindow* hsplit_{};
+  wxWindow* server_sidebar_{};
+  ThemedChoice* workspace_server_picker_{};
+  RoundButton* second_workspace_btn_{};
+  bool compact_workspace_ = false;
+  bool peer_refresh_queued_ = false;
+  int normal_sidebar_sash_ = 0;
+  int console_sash_ = 0;
+  std::string workspace_server_id_;
+  std::string workspace_command_id_;
+  std::vector<std::string> workspace_picker_ids_;
   wxTextCtrl* server_search_{};
   ThemedCheckBox* server_archive_cb_{};
   wxStaticText* servers_section_{};
   StripedListCtrl* servers_{};
+  wxPanel* workspace_{};
+  wxPanel* server_header_{};
+  wxSizer* mode_nav_{};
+  wxScrolledWindow* fleet_panel_{};
+  RoundButton* fleet_btn_{};
+  struct FleetIssue {
+    std::string server_id;
+    std::string title;
+    std::string details;
+    HealthLevel level;
+    std::string backup_job_id;
+    bool operator==(const FleetIssue&) const = default;
+  };
+  std::vector<FleetIssue> fleet_issues_;
+  int fleet_server_count_ = -1;
   wxStaticText* server_heading_{};
   wxStaticText* server_meta_{};
   WorkspaceMode workspace_mode_ = WorkspaceMode::Commands;

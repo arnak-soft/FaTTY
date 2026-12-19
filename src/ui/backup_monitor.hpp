@@ -20,7 +20,7 @@ class BackupMonitor : public wxEvtHandler {
   enum class JobActivity { Scheduled, Ready, Running, WaitingForBackup, WaitingForServer, WaitingForMaintenance };
   struct Deps {
     std::function<Config&()> config;
-    std::function<std::string()> busy_server_id;
+    std::function<bool(const std::string&)> server_busy;
     std::shared_ptr<std::atomic<bool>> alive;
     std::shared_ptr<BackupJournal> journal;
     std::function<void()> on_change;

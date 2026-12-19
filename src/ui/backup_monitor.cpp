@@ -13,8 +13,8 @@
 namespace fatty {
 
 namespace {
-bool uses_busy_server(const BackupJob& job, const std::string& server_id) {
-  return !server_id.empty() && (job.source_server_id == server_id || job.dest_server_id == server_id);
+bool uses_busy_server(const BackupJob& job, const std::function<bool(const std::string&)>& is_busy) {
+  return is_busy && (is_busy(job.source_server_id) || is_busy(job.dest_server_id));
 }
 }  // namespace
 
@@ -62,7 +62,7 @@ BackupMonitor::JobActivity BackupMonitor::activity(const BackupJob& job, double 
   if (!requested && !backup_job_is_due(job, now)) return JobActivity::Scheduled;
   if (maintenance_) return JobActivity::WaitingForMaintenance;
   if (!running_job_id_.empty()) return JobActivity::WaitingForBackup;
-  if (!requested && deps_.busy_server_id && uses_busy_server(job, deps_.busy_server_id())) {
+  if (!requested && uses_busy_server(job, deps_.server_busy)) {
     return JobActivity::WaitingForServer;
   }
   return JobActivity::Ready;
@@ -85,10 +85,9 @@ void BackupMonitor::tick() {
   if (!deps_.config) return;
   Config& cfg = deps_.config();
   const double now = unix_now();
-  const auto busy = deps_.busy_server_id ? deps_.busy_server_id() : std::string{};
   for (const auto& job : cfg.backup_jobs) {
     if (!backup_job_is_due(job, now)) continue;
-    if (uses_busy_server(job, busy)) continue;
+    if (uses_busy_server(job, deps_.server_busy)) continue;
     start_job(job.id, false);
     return;
   }
