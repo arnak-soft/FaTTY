@@ -855,7 +855,7 @@ void BackupWindow::update_action_buttons() {
   update_next_run();
   if (installed) {
     const auto checked = format_unix_local(job->last_cron_result_unix);
-    cron_result_hint_->SetLabel(checked.empty() ? L"Результат серверного cron ещё не получен." :
+    cron_result_hint_->SetLabel(checked.empty() ? wxString(L"Результат серверного cron ещё не получен.") :
                               L"Последний полученный запуск cron: " + wxString::FromUTF8(checked));
   }
   Layout();

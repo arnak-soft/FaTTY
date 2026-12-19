@@ -4,6 +4,9 @@ build/
 build-*/
 out/
 *.exe
+build_out.txt
+/fatty/
+*.lnk
 
 # Python (scripts/make_icon.py tooling)
 .venv/
