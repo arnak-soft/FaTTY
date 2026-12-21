@@ -243,7 +243,11 @@ bool confirm_master_password(wxWindow* parent, SessionVault& vault, Config& conf
                              const wxString& reason = L"");
 
 /// Подтверждение учётной записи Windows (CredUI), когда мастер-пароля нет.
-bool confirm_windows_password(wxWindow* parent, const wxString& reason = L"");
+bool confirm_windows_password(wxWindow* parent, const wxString& reason = L"",
+                              const wxString& title = L"Пароль VPS");
+
+/// Перед экспортом: мастер-пароль, либо подтверждение Windows, если от vault отказались.
+bool confirm_export_access(wxWindow* parent, SessionVault& vault, Config& config);
 
 /// Показать сохранённый пароль VPS и скопировать в буфер.
 void show_revealed_password(wxWindow* parent, const wxString& title, const std::string& password);
@@ -269,9 +273,9 @@ struct ImportChoice {
 // Импорт: превью содержимого, галочки VPS/настроек; «Добавить» — Enter, «Заменить всё» — слева.
 ImportChoice ask_import_options(wxWindow* parent, const wxString& filename,
                                 const std::vector<ExportServerInfo>& servers, bool has_settings);
-// Экспорт: список VPS с галочками; пароли выключены, пока не отметили.
+// Экспорт: сначала мастер-пароль, затем список VPS с галочками; пароли выключены, пока не отметили.
 // preselect_server_id — если не пусто, отмечен только этот VPS (остальные сняты).
-ExportChoice ask_export_options(wxWindow* parent, const Config& config,
+ExportChoice ask_export_options(wxWindow* parent, Config& config, SessionVault& vault,
                                 const std::string& preselect_server_id = {});
 // accept_default == false — Enter и Escape оставляют отказ. Кнопка согласия тогда без акцента.
 bool ask_confirm(wxWindow* parent, const wxString& title, const wxString& message, const wxString& accept_label,

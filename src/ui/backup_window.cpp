@@ -500,14 +500,16 @@ bool edit_backup_job_dialog(wxWindow* parent, BackupJob& job, Config& config, Ap
 
 BackupWindow::BackupWindow(wxWindow* parent, Config* config, BackupMonitor* monitor,
                            std::shared_ptr<BackupJournal> journal, AppSettings* settings,
-                           std::function<void()> persist, std::string preferred_server_id)
+                           std::function<void()> persist, std::string preferred_server_id,
+                           std::function<bool()> confirm_export)
     : wxPanel(parent),
       config_(config),
       monitor_(monitor),
       journal_(std::move(journal)),
       settings_(settings),
       persist_(std::move(persist)),
-      preferred_server_id_(std::move(preferred_server_id)) {
+      preferred_server_id_(std::move(preferred_server_id)),
+      confirm_export_(std::move(confirm_export)) {
   SetName(L"card-page");
   auto* root = new wxBoxSizer(wxVERTICAL);
   hint_ = muted_label(
@@ -819,7 +821,8 @@ void BackupWindow::open_journal() {
     return;
   }
   if (!journal_window_) {
-    journal_window_ = new BackupJournalWindow(wxGetTopLevelParent(this), journal_, settings_, persist_);
+    journal_window_ = new BackupJournalWindow(wxGetTopLevelParent(this), journal_, settings_, persist_,
+                                              confirm_export_);
     journal_window_->Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& ev) {
       journal_window_ = nullptr;
       ev.Skip();

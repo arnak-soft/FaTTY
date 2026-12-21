@@ -669,7 +669,8 @@ void AppFrame::build_ui() {
   auto* run_pair = new wxPanel(groups_page, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_NONE);
   run_pair->SetName(L"card-page");
   run_pair->SetBackgroundColour(Theme::elevated());
-  stop_btn_ = make_button(run_pair, L"Остановить текущий", BtnIcon::Stop);
+  stop_btn_ = make_button(run_pair, L"Стоп", BtnIcon::Stop);
+  stop_btn_->SetToolTip(L"Остановить текущую команду");
   run_btn_ = accent_button(run_pair, L"Запустить", BtnIcon::Play);
   run_btn_->SetToolTip(L"F5, Enter или двойной клик");
   stop_btn_->Enable(false);
@@ -679,28 +680,30 @@ void AppFrame::build_ui() {
   run_pair->SetSizer(pair_sz);
   // Без wxEXTEND_LAST_ON_EACH_LINE: иначе последняя кнопка ряда растягивается на всю ширину.
   auto* cbtns = new wxWrapSizer(wxHORIZONTAL, wxREMOVE_LEADING_SPACES);
+  add_btn(cbtns, run_pair);
   add_btn(cbtns, cadd);
   add_btn(cbtns, presets);
   add_btn(cbtns, gadd);
-  add_btn(cbtns, run_pair);
   auto* gs = new wxBoxSizer(wxVERTICAL);
   auto* command_search_row = new wxBoxSizer(wxHORIZONTAL);
   command_search_ = new wxTextCtrl(groups_page, wxID_ANY);
-  command_search_->SetHint(L"Поиск команд по названию и тексту");
+  command_search_->SetHint(L"Поиск команд");
+  command_search_->SetToolTip(L"Поиск по названию и тексту команды");
   search_all_groups_ = new ThemedCheckBox(groups_page, wxID_ANY, L"Все группы");
   command_search_row->Add(command_search_, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
   command_search_row->Add(search_all_groups_, 0, wxALIGN_CENTER_VERTICAL);
-  gs->Add(command_search_row, 0, wxEXPAND | wxBOTTOM, gap);
+  command_search_->SetMinSize(FromDIP(wxSize(190, -1)));
+  cbtns->Add(command_search_row, 0, wxALIGN_CENTER_VERTICAL | wxBOTTOM, gap);
+  gs->Add(cbtns, 0, wxEXPAND);
   gs->Add(groups_nb_, 1, wxEXPAND);
   command_search_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { refresh_commands(); });
   search_all_groups_->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { refresh_commands(); });
-  command_details_ = new wxTextCtrl(groups_page, wxID_ANY, L"", wxDefaultPosition, FromDIP(wxSize(-1, 100)),
+  command_details_ = new wxTextCtrl(groups_page, wxID_ANY, L"", wxDefaultPosition, FromDIP(wxSize(-1, 76)),
                                     wxTE_MULTILINE | wxTE_READONLY);
   command_details_->SetName(L"Детали команды");
   style_text(command_details_, true);
   gs->Add(command_details_, 0, wxEXPAND | wxTOP, gap);
   command_details_->Hide();
-  gs->Add(cbtns, 0, wxEXPAND | wxTOP, pad);
   groups_page->SetSizer(gs);
 
   auto* bundles_page = new wxPanel(right_nb);
@@ -1371,7 +1374,11 @@ void AppFrame::show_journal(const std::string& entry_id) {
                                                                             : (command.remote_shell.empty()
                                                                                    ? target.remote_shell : command.remote_shell));
     }, &config_.settings, [this] { return persist(); },
-       [this](const JournalEntry& entry) { return reveal_journal_command(entry); });
+       [this](const JournalEntry& entry) { return reveal_journal_command(entry); },
+       [this] {
+         wxWindow* parent = journal_window_ ? static_cast<wxWindow*>(journal_window_) : this;
+         return confirm_export_access(parent, vault_, config_);
+       });
     journal_window_->Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& ev) {
       journal_window_ = nullptr;
       ev.Skip();
@@ -1463,7 +1470,8 @@ void AppFrame::ensure_mode_panels() {
   if (!backup_panel_ && backups_) {
     auto* s = selected_server();
     backup_panel_ = new BackupWindow(mode_stack_, &config_, backups_.get(), backup_journal_, &config_.settings,
-                                     [this] { persist(); }, s ? s->id : std::string{});
+                                     [this] { persist(); }, s ? s->id : std::string{},
+                                     [this] { return confirm_export_access(this, vault_, config_); });
     if (auto* sz = mode_stack_->GetSizer()) sz->Add(backup_panel_, 1, wxEXPAND);
     backup_panel_->Hide();
   }
@@ -2540,7 +2548,7 @@ void AppFrame::setup_command_columns() {
     } else if (id == "avg") {
       commands_->AppendColumn(L"Ср. время", wxLIST_FORMAT_LEFT, FromDIP(100));
     } else {
-      commands_->AppendColumn(L"Название", wxLIST_FORMAT_LEFT, FromDIP(160));
+      commands_->AppendColumn(L"Название", wxLIST_FORMAT_LEFT, FromDIP(160), true);
     }
   }
   auto it = config_.settings.column_widths.find(config_.settings.extended_command_columns ? "commands" : "commands_compact");
@@ -3865,7 +3873,7 @@ void AppFrame::edit_group_folder(const std::string& group_id) {
 }
 
 void AppFrame::export_config(const std::string& preselect_server_id) {
-  const ExportChoice opt = ask_export_options(this, config_, preselect_server_id);
+  const ExportChoice opt = ask_export_options(this, config_, vault_, preselect_server_id);
   if (!opt.accepted) return;
   const std::string stamp = format_unix_filename_stamp();
   wxString export_name = wxString::FromUTF8("fatty-backup-" + stamp + ".json");

@@ -37,7 +37,7 @@ namespace fatty {
 namespace {
 
 bool g_dark = true;
-int g_mono_pt = 12;
+int g_mono_pt = 10;
 wxColour g_surface_accent;  // invalid = нет тона VPS
 
 wxColour with_surface(const wxColour& base, float amount_dark, float amount_light) {

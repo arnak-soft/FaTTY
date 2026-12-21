@@ -19,7 +19,8 @@ class JournalWindow : public wxFrame {
   JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
                 std::function<void(const JournalEntry&)> on_rerun, AppSettings* settings = nullptr,
                 std::function<bool()> persist = {},
-                std::function<bool(const JournalEntry&)> reveal = {});
+                std::function<bool(const JournalEntry&)> reveal = {},
+                std::function<bool()> confirm_export = {});
   ~JournalWindow() override;
   void focus_entry(const std::string& id);
 
@@ -41,6 +42,7 @@ class JournalWindow : public wxFrame {
   AppSettings* settings_{};
   std::function<bool()> persist_;
   std::function<bool(const JournalEntry&)> reveal_;
+  std::function<bool()> confirm_export_;
   std::vector<JournalEntry> entries_;
   wxListCtrl* list_{};
   wxTextCtrl* detail_{};

@@ -106,6 +106,7 @@ void test_config_roundtrip() {
          loaded.settings.journal_filter_presets.front().query == "ошибка", "roundtrip journal filter preset");
   expect(loaded.settings.sort_servers_by_usage, "roundtrip automatic VPS ordering preference");
   expect(loaded.settings.console_collapsed, "roundtrip console collapsed");
+  expect(loaded.settings.terminal_font_pt == 10, "roundtrip default terminal font");
   const auto export_path = dir / "export.json";
   write_export(export_path, cfg, false, false);
   Config imported;
@@ -160,6 +161,27 @@ void test_config_roundtrip() {
   expect(!migrated.settings.sort_servers_by_usage, "automatic VPS ordering is opt-in");
   expect(!migrated.settings.extended_command_columns && !migrated.settings.console_collapsed,
          "legacy layout defaults to compact columns and open console");
+  expect(migrated.settings.terminal_font_pt == 10, "legacy missing font size defaults to 10");
+
+  nlohmann::json old_font = nlohmann::json::parse(R"({
+    "vault": {},
+    "servers": [],
+    "settings": {"terminal_font_pt": 12}
+  })");
+  std::filesystem::path old_font_path = dir / "old-font.json";
+  atomic_write_text(old_font_path, old_font.dump(2));
+  Config old_font_cfg = load_config_from(old_font_path);
+  expect(old_font_cfg.settings.terminal_font_pt == 10, "stored old default font 12 becomes 10");
+
+  nlohmann::json kept_font = nlohmann::json::parse(R"({
+    "vault": {},
+    "servers": [],
+    "settings": {"terminal_font_pt": 12, "terminal_font_default_10": true}
+  })");
+  std::filesystem::path kept_font_path = dir / "kept-font.json";
+  atomic_write_text(kept_font_path, kept_font.dump(2));
+  Config kept_font_cfg = load_config_from(kept_font_path);
+  expect(kept_font_cfg.settings.terminal_font_pt == 12, "explicit font 12 stays after the default change");
   expect(migrated.groups.size() == 1, "legacy folders -> groups");
   expect(migrated.commands[0].group_id == "g1", "legacy folder_id -> group_id");
   expect(migrated.settings.last_group_by_server["s1"] == "g1", "legacy last_folder_by_server");

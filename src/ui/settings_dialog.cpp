@@ -194,14 +194,14 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   font_row->Add(new wxStaticText(general, wxID_ANY, L"Шрифт терминала"), 0, wxALIGN_CENTER_VERTICAL);
   wxArrayString font_sizes;
   const int font_pts[] = {10, 12, 14, 16, 18};
-  int font_sel = 1;
+  int font_sel = 0;
   for (int i = 0; i < 5; ++i) {
     font_sizes.Add(std::to_wstring(font_pts[i]));
     if (font_pts[i] == st.terminal_font_pt) font_sel = i;
   }
   terminal_font_ = new ThemedChoice(general, wxID_ANY, wxDefaultPosition, wxDefaultSize, font_sizes);
   terminal_font_->SetSelection(font_sel);
-  terminal_font_->SetToolTip(L"Shell, панель «Вывод» и моноширинный текст. По умолчанию 12.");
+  terminal_font_->SetToolTip(L"Shell, панель «Вывод» и моноширинный текст. По умолчанию 10.");
   font_row->Add(terminal_font_, 0, wxLEFT, 8);
   auto* trow = new wxBoxSizer(wxHORIZONTAL);
   trow->Add(new wxStaticText(general, wxID_ANY, L"Таймаут новых команд, с"), 0, wxALIGN_CENTER_VERTICAL);
@@ -473,7 +473,9 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   backup_note->Wrap(FromDIP(480));
   auto* open_backups = make_button(data, L"Открыть папку копий", BtnIcon::Folder);
   auto* io_note = new wxStaticText(
-      data, wxID_ANY, L"Экспорт и импорт открывают окно выбора: какие VPS и настройки попадут в файл / из файла.");
+      data, wxID_ANY,
+      L"Экспорт сначала спрашивает мастер-пароль, затем какие VPS и настройки попадут в файл. "
+      L"Импорт открывает окно выбора из файла.");
   io_note->SetName(L"muted");
   io_note->SetForegroundColour(Theme::muted());
   io_note->Wrap(FromDIP(480));
@@ -561,7 +563,7 @@ SettingsDialog::SettingsDialog(wxWindow* parent, Config& config, SessionVault& v
   open_dir->Bind(wxEVT_BUTTON, [](wxCommandEvent&) { open_directory(app_dir()); });
   open_backups->Bind(wxEVT_BUTTON, [](wxCommandEvent&) { open_directory(backups_dir()); });
   exp->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-    const ExportChoice opt = ask_export_options(this, config_);
+    const ExportChoice opt = ask_export_options(this, config_, vault_);
     if (!opt.accepted) return;
     const auto export_name =
         wxString::FromUTF8("fatty-backup-" + format_unix_filename_stamp() + ".json");
@@ -638,7 +640,7 @@ void SettingsDialog::on_save(wxCommandEvent&) {
   {
     const int font_pts[] = {10, 12, 14, 16, 18};
     const int sel = terminal_font_->GetSelection();
-    config_.settings.terminal_font_pt = (sel >= 0 && sel < 5) ? font_pts[sel] : 12;
+    config_.settings.terminal_font_pt = (sel >= 0 && sel < 5) ? font_pts[sel] : 10;
   }
   if (config_.settings.theme != old_theme) {
     wxMessageBox(L"Тема применена. Галочки, списки, меню, полосы прокрутки и индикатор уже в новых цветах.\n"

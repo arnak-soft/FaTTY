@@ -29,7 +29,8 @@ class BackupWindow : public wxPanel {
  public:
   BackupWindow(wxWindow* parent, Config* config, BackupMonitor* monitor,
                std::shared_ptr<BackupJournal> journal, AppSettings* settings = nullptr,
-               std::function<void()> persist = {}, std::string preferred_server_id = {});
+               std::function<void()> persist = {}, std::string preferred_server_id = {},
+               std::function<bool()> confirm_export = {});
   ~BackupWindow() override;
   void reload();
   bool maintenance_busy() const { return maintenance_busy_; }
@@ -63,6 +64,7 @@ class BackupWindow : public wxPanel {
   std::shared_ptr<BackupJournal> journal_;
   AppSettings* settings_ = nullptr;
   std::function<void()> persist_;
+  std::function<bool()> confirm_export_;
   std::string preferred_server_id_;
   std::vector<std::string> row_job_ids_;
   std::map<std::pair<std::string, std::string>, std::pair<std::int64_t, double>> legacy_archive_stats_;

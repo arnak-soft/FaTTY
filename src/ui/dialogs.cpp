@@ -2091,7 +2091,7 @@ void CreateMasterDialog::on_submit(wxCommandEvent&) {
   EndModal(wxID_OK);
 }
 
-bool confirm_windows_password(wxWindow* parent, const wxString& reason) {
+bool confirm_windows_password(wxWindow* parent, const wxString& reason, const wxString& title) {
   void* hwnd = nullptr;
 #ifdef __WXMSW__
   if (parent) hwnd = parent->GetHandle();
@@ -2100,11 +2100,20 @@ bool confirm_windows_password(wxWindow* parent, const wxString& reason) {
       reason.empty() ? std::wstring(L"Подтвердите учётную запись Windows, чтобы показать пароль.")
                      : reason.ToStdWstring();
   if (!confirm_windows_user(hwnd, msg)) {
-    wxMessageBox(L"Не удалось подтвердить учётную запись Windows.", L"Пароль VPS",
-                 wxOK | wxICON_WARNING, parent);
+    wxMessageBox(L"Не удалось подтвердить учётную запись Windows.",
+                 title.empty() ? wxString(L"Пароль VPS") : title, wxOK | wxICON_WARNING, parent);
     return false;
   }
   return true;
+}
+
+bool confirm_export_access(wxWindow* parent, SessionVault& vault, Config& config) {
+  if (config.has_vault) {
+    return confirm_master_password(parent, vault, config,
+                                   L"Введите мастер-пароль, чтобы выполнить экспорт.");
+  }
+  return confirm_windows_password(parent, L"Подтвердите учётную запись Windows, чтобы выполнить экспорт.",
+                                  L"Экспорт");
 }
 
 bool confirm_master_password(wxWindow* parent, SessionVault& vault, Config& config, const wxString& reason) {
@@ -2407,7 +2416,8 @@ ImportChoice ask_import_options(wxWindow* parent, const wxString& filename,
   return out;
 }
 
-ExportChoice ask_export_options(wxWindow* parent, const Config& config, const std::string& preselect_server_id) {
+ExportChoice ask_export_options(wxWindow* parent, Config& config, SessionVault& vault,
+                                const std::string& preselect_server_id) {
   class Dlg : public PositionedDialog {
    public:
     bool secrets = false;
@@ -2518,6 +2528,7 @@ ExportChoice ask_export_options(wxWindow* parent, const Config& config, const st
     wxMessageBox(L"Нет VPS для экспорта.", L"Экспорт", wxOK | wxICON_INFORMATION, parent);
     return out;
   }
+  if (!confirm_export_access(parent, vault, config)) return out;
   Dlg dlg(parent, config, preselect_server_id);
   dlg.setup_layout(nullptr, "export_options", true, {});
   if (dlg.ShowModal() != wxID_OK) return out;

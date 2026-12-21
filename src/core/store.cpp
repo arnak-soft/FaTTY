@@ -1031,7 +1031,11 @@ Config load_config_from(const std::filesystem::path& path) {
   if (st.theme != "light" && st.theme != "dark") {
     st.theme = "dark";
   }
-  st.terminal_font_pt = json_int(settings_raw, "terminal_font_pt", 12, 8, 24);
+  st.terminal_font_pt = json_int(settings_raw, "terminal_font_pt", 10, 8, 24);
+  // Старый дефолт 12 писался в конфиг, даже если размер не выбирали вручную.
+  if (!settings_raw.value("terminal_font_default_10", false) && st.terminal_font_pt == 12) {
+    st.terminal_font_pt = 10;
+  }
   st.show_command_folder_column = settings_raw.value("show_command_folder_column", true);
   st.extended_command_columns = settings_raw.value("extended_command_columns", false);
   st.console_collapsed = settings_raw.value("console_collapsed", false);
@@ -1352,6 +1356,7 @@ json config_payload(const Config& config, const SessionVault* vault, bool saving
       {"master_password_lockout_minutes", config.settings.master_password_lockout_minutes},
       {"theme", config.settings.theme},
       {"terminal_font_pt", config.settings.terminal_font_pt},
+      {"terminal_font_default_10", true},
       {"show_command_folder_column", config.settings.show_command_folder_column},
       {"extended_command_columns", config.settings.extended_command_columns},
       {"console_collapsed", config.settings.console_collapsed},

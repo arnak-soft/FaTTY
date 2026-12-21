@@ -25,9 +25,11 @@
 namespace fatty {
 
 BackupJournalWindow::BackupJournalWindow(wxWindow* parent, std::shared_ptr<BackupJournal> journal,
-                                         AppSettings* settings, std::function<void()> persist)
+                                         AppSettings* settings, std::function<void()> persist,
+                                         std::function<bool()> confirm_export)
     : wxFrame(parent, wxID_ANY, L"Журнал резервных копий", wxDefaultPosition, wxDefaultSize),
-      journal_(std::move(journal)) {
+      journal_(std::move(journal)),
+      confirm_export_(std::move(confirm_export)) {
   set_icon(this);
   const bool had_geometry = settings && settings->dialog_geometry.count("backup_journal");
   SetSize(FromDIP(wxSize(960, 580)));
@@ -123,6 +125,7 @@ BackupJournalWindow::BackupJournalWindow(wxWindow* parent, std::shared_ptr<Backu
     }
   });
   save->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+    if (!confirm_export_ || !confirm_export_()) return;
     wxFileDialog dlg(this, L"Сохранить журнал резервов", L"", L"backup_journal.txt", L"Text|*.txt",
                      wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
     if (dlg.ShowModal() != wxID_OK) return;

@@ -120,32 +120,33 @@ void StripedListCtrl::Header::on_paint(wxPaintEvent&) {
   int x = -owner_->h_offset();
   for (std::size_t i = 0; i < owner_->columns_.size(); ++i) {
     const auto& col = owner_->columns_[i];
+    const int width = owner_->display_width(static_cast<int>(i));
     const bool sorted = static_cast<int>(i) == owner_->sort_col_;
-    wxRect col_rc(x, 0, col.width, h);
+    wxRect col_rc(x, 0, width, h);
     if (sorted) {
       dc.SetPen(*wxTRANSPARENT_PEN);
       dc.SetBrush(wxBrush(Theme::sorted_header()));
       dc.DrawRectangle(col_rc);
       dc.SetPen(wxPen(Theme::accent(), FromDIP(2)));
-      dc.DrawLine(x, h - FromDIP(2), x + col.width, h - FromDIP(2));
+      dc.DrawLine(x, h - FromDIP(2), x + width, h - FromDIP(2));
     }
     wxFont font = Theme::ui_small();
     if (sorted) font.SetWeight(wxFONTWEIGHT_SEMIBOLD);
     dc.SetFont(font);
     dc.SetTextForeground(sorted ? Theme::text_bright() : Theme::muted());
-    wxRect cell(x + pad, 0, std::max(0, col.width - pad * 2), h);
+    wxRect cell(x + pad, 0, std::max(0, width - pad * 2), h);
     if (sorted && cell.width > arrow_w + arrow_gap) {
       cell.width -= arrow_w + arrow_gap;
     }
     dc.SetClippingRegion(cell);
     dc.DrawLabel(col.title, cell, wxALIGN_LEFT | wxALIGN_CENTER_VERTICAL);
     dc.DestroyClippingRegion();
-    if (sorted && col.width > pad + arrow_w) {
-      const int arrow_x = x + col.width - pad - arrow_w;
+    if (sorted && width > pad + arrow_w) {
+      const int arrow_x = x + width - pad - arrow_w;
       const int arrow_y = (h - arrow_h) / 2;
       draw_sort_arrow(dc, this, arrow_x, arrow_y, owner_->sort_asc_, Theme::accent());
     }
-    x += col.width;
+    x += width;
     dc.SetPen(wxPen(Theme::border()));
     dc.DrawLine(x - 1, FromDIP(4), x - 1, h - FromDIP(4));
   }
@@ -153,7 +154,7 @@ void StripedListCtrl::Header::on_paint(wxPaintEvent&) {
     int mark = -owner_->h_offset();
     const int n = static_cast<int>(owner_->columns_.size());
     for (int i = 0; i < drop_before_ && i < n; ++i) {
-      mark += owner_->columns_[static_cast<std::size_t>(i)].width;
+      mark += owner_->display_width(i);
     }
     dc.SetPen(wxPen(Theme::accent(), FromDIP(2)));
     dc.DrawLine(mark, FromDIP(2), mark, h - FromDIP(2));
@@ -167,7 +168,7 @@ int StripedListCtrl::Header::hit_split(int x) const {
   int pos = 0;
   const int grip = FromDIP(5);
   for (int i = 0; i < static_cast<int>(owner_->columns_.size()); ++i) {
-    pos += owner_->columns_[static_cast<std::size_t>(i)].width;
+    pos += owner_->display_width(i);
     if (std::abs(abs_x - pos) <= grip) return i;
   }
   return -1;
@@ -177,7 +178,7 @@ int StripedListCtrl::Header::hit_column(int x) const {
   const int abs_x = x + owner_->h_offset();
   int pos = 0;
   for (int i = 0; i < static_cast<int>(owner_->columns_.size()); ++i) {
-    pos += owner_->columns_[static_cast<std::size_t>(i)].width;
+    pos += owner_->display_width(i);
     if (abs_x < pos) return i;
   }
   return -1;
@@ -188,7 +189,7 @@ int StripedListCtrl::Header::drop_before_at(int x) const {
   int pos = 0;
   const int n = static_cast<int>(owner_->columns_.size());
   for (int i = 0; i < n; ++i) {
-    const int w = owner_->columns_[static_cast<std::size_t>(i)].width;
+    const int w = owner_->display_width(i);
     if (abs_x < pos + w / 2) return i;
     pos += w;
   }
@@ -214,7 +215,7 @@ void StripedListCtrl::Header::on_mouse(wxMouseEvent& e) {
     if (split >= 0) {
       drag_col_ = split;
       drag_start_x_ = x;
-      drag_start_w_ = owner_->columns_[static_cast<std::size_t>(split)].width;
+      drag_start_w_ = owner_->display_width(split);
       CaptureMouse();
       SetCursor(wxCURSOR_SIZEWE);
       return;
@@ -329,7 +330,7 @@ int StripedListCtrl::Body::hit_column(int x) const {
   const int abs_x = x + owner_->h_offset();
   int acc = 0;
   for (int i = 0; i < static_cast<int>(owner_->columns_.size()); ++i) {
-    const int w = owner_->columns_[static_cast<std::size_t>(i)].width;
+    const int w = owner_->display_width(i);
     if (abs_x >= acc && abs_x < acc + w) return i;
     acc += w;
   }
@@ -344,7 +345,7 @@ int StripedListCtrl::Body::hit_badge(int row, int col, int x) const {
   }
   const int abs_x = x + owner_->h_offset();
   int col_x = 0;
-  for (int i = 0; i < col; ++i) col_x += owner_->columns_[static_cast<std::size_t>(i)].width;
+  for (int i = 0; i < col; ++i) col_x += owner_->display_width(i);
   const int pad = FromDIP(6);
   const int size = owner_->badge_size();
   const int gap = owner_->badge_gap();
@@ -396,7 +397,7 @@ void StripedListCtrl::Body::on_paint(wxPaintEvent&) {
     dc.SetTextForeground(item.text.IsOk() ? item.text : Theme::text());
     int x = -owner_->h_offset();
     for (int col = 0; col < static_cast<int>(owner_->columns_.size()); ++col) {
-      const int w = owner_->columns_[static_cast<std::size_t>(col)].width;
+      const int w = owner_->display_width(col);
       if (col == owner_->sort_col_) {
         dc.SetPen(*wxTRANSPARENT_PEN);
         dc.SetBrush(wxBrush(Theme::sorted_column(bg)));
@@ -458,7 +459,7 @@ void StripedListCtrl::Body::on_motion(wxMouseEvent& e) {
   const wxFont list_font = owner_->GetFont().IsOk() ? owner_->GetFont() : Theme::ui();
   dc.SetFont(list_font);
   const int pad = FromDIP(6);
-  const int col_w = owner_->columns_[static_cast<std::size_t>(col)].width;
+  const int col_w = owner_->display_width(col);
   const auto badges = col < static_cast<int>(item.badges.size()) ? item.badges[static_cast<std::size_t>(col)].size() : 0;
   const int badge_width = static_cast<int>(badges) * (owner_->badge_size() + owner_->badge_gap());
   if (dc.GetTextExtent(text).x > std::max(0, col_w - pad * 2 - badge_width)) {
@@ -653,8 +654,8 @@ void StripedListCtrl::DeleteAllItems() {
   refresh_body();
 }
 
-void StripedListCtrl::AppendColumn(const wxString& title, int, int width) {
-  columns_.push_back({title, width > 0 ? width : FromDIP(80)});
+void StripedListCtrl::AppendColumn(const wxString& title, int, int width, bool stretch) {
+  columns_.push_back({title, width > 0 ? width : FromDIP(80), stretch});
   for (auto& row : rows_) ensure_cells(row);
   update_h_scroll();
   if (header_) header_->Refresh();
@@ -870,6 +871,12 @@ int StripedListCtrl::row_height() const {
 int StripedListCtrl::header_height() const { return FromDIP(28); }
 int StripedListCtrl::badge_size() const { return FromDIP(10); }
 int StripedListCtrl::badge_gap() const { return FromDIP(4); }
+
+int StripedListCtrl::display_width(int col) const {
+  const auto& column = columns_[static_cast<std::size_t>(col)];
+  if (!column.stretch || !body_) return column.width;
+  return column.width + std::max(0, body_->GetClientSize().x - content_width());
+}
 
 int StripedListCtrl::content_width() const {
   int w = 0;

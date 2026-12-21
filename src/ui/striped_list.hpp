@@ -31,7 +31,7 @@ class StripedListCtrl : public wxPanel {
   void DeleteAllItems();
   int GetItemCount() const { return static_cast<int>(rows_.size()); }
 
-  void AppendColumn(const wxString& title, int format, int width);
+  void AppendColumn(const wxString& title, int format, int width, bool stretch = false);
   bool DeleteColumn(int col);
   int GetColumnCount() const { return static_cast<int>(columns_.size()); }
   void SetColumnWidth(int col, int width);
@@ -53,6 +53,7 @@ class StripedListCtrl : public wxPanel {
   struct Column {
     wxString title;
     int width = 80;
+    bool stretch = false;
   };
   struct Row {
     std::vector<wxString> cells;
@@ -125,6 +126,7 @@ class StripedListCtrl : public wxPanel {
   void refresh_body();
   int badge_size() const;
   int badge_gap() const;
+  int display_width(int col) const;
   int content_width() const;
   int h_offset() const { return h_offset_; }
   void set_h_offset(int offset);

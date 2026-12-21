@@ -20,7 +20,8 @@ class RoundButton;
 class BackupJournalWindow : public wxFrame {
  public:
   BackupJournalWindow(wxWindow* parent, std::shared_ptr<BackupJournal> journal,
-                      AppSettings* settings = nullptr, std::function<void()> persist = {});
+                      AppSettings* settings = nullptr, std::function<void()> persist = {},
+                      std::function<bool()> confirm_export = {});
   ~BackupJournalWindow() override;
 
  private:
@@ -30,6 +31,7 @@ class BackupJournalWindow : public wxFrame {
   const BackupJournalEntry* selected() const;
 
   std::shared_ptr<BackupJournal> journal_;
+  std::function<bool()> confirm_export_;
   std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
   std::vector<BackupJournalEntry> entries_;
   wxListCtrl* list_{};

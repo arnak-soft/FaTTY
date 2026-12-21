@@ -252,7 +252,7 @@ struct AppSettings {
   int master_password_max_attempts = 5;
   int master_password_lockout_minutes = 20;
   std::string theme = "dark";
-  int terminal_font_pt = 12;
+  int terminal_font_pt = 10;
   bool show_command_folder_column = true;
   bool extended_command_columns = false;
   bool console_collapsed = false;

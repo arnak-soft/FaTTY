@@ -34,10 +34,15 @@ enum Period { AllTime, Today, RecentWeek, Custom };
 
 JournalWindow::JournalWindow(wxWindow* parent, std::shared_ptr<Journal> journal,
                              std::function<void(const JournalEntry&)> on_rerun, AppSettings* settings,
-                             std::function<bool()> persist, std::function<bool(const JournalEntry&)> reveal)
+                             std::function<bool()> persist, std::function<bool(const JournalEntry&)> reveal,
+                             std::function<bool()> confirm_export)
     : wxFrame(parent, wxID_ANY, L"Журнал команд", wxDefaultPosition, wxDefaultSize),
       journal_(std::move(journal)),
-      on_rerun_(std::move(on_rerun)), settings_(settings), persist_(std::move(persist)), reveal_(std::move(reveal)) {
+      on_rerun_(std::move(on_rerun)),
+      settings_(settings),
+      persist_(std::move(persist)),
+      reveal_(std::move(reveal)),
+      confirm_export_(std::move(confirm_export)) {
   set_icon(this);
   const bool had_geometry = settings && settings->dialog_geometry.count("journal");
   SetSize(FromDIP(wxSize(960, 580)));
@@ -411,6 +416,7 @@ void JournalWindow::show_presets(wxWindow* anchor) {
 
 void JournalWindow::export_entries() {
   if (entries_.empty()) return;
+  if (!confirm_export_ || !confirm_export_()) return;
   const auto rows = selected_rows();
   const auto snapshot = entries_;
   wxDialog dialog(this, wxID_ANY, L"Экспорт журнала", wxDefaultPosition, FromDIP(wxSize(740, 520)),
